@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+"""Typed exception hierarchy for xynthex-py."""
+
+from __future__ import annotations
+
+
+class XynthexError(Exception):
+    """Base exception for all Xynthex client errors."""
+
+
+class ApiError(XynthexError):
+    """HTTP error returned by the Xynthex REST gateway."""
+
+    def __init__(
+        self,
+        status_code: int,
+        reason: str,
+        *,
+        path: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.reason = reason
+        self.path = path
+        location = f" on {path}" if path else ""
+        super().__init__(f"rest api error {status_code}{location}: {reason}")
+
+
+class ProtocolError(XynthexError):
+    """Protocol violation or unexpected message on a gateway connection."""
+
+
+class SessionError(XynthexError):
+    """Authentication, logon, handshake, or session lifecycle failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        self.code = code
+        self.reason = reason
+        super().__init__(message)
+
+
+class CodecError(XynthexError):
+    """Binary or text wire encoding/decoding error."""

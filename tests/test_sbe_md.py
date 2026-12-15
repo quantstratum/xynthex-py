@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: MIT
+"""Tests for all SBE-MD templates (Schema 22617, Version 3, IDs 1..24) and SbeMdClient."""
+
+from __future__ import annotations
+
+import asyncio
+from decimal import Decimal
+
+from xynthex.sbe.codec import (
+    MD_LENGTH_PREFIX_LEN,
+    decode_md_length,
+    decode_sbe_header,
+    encode_md_frame,
+)
+from xynthex.sbe.md import (
+    APP_SCHEMA_ID,
+    APP_SCHEMA_VERSION,
+    BookDelta,
+    BookLevel,
+    BookSnapshot,
+    DefinitionsEnd,
+    Fixing,
+    FundingRate,
+    Heartbeat,
+    IndexValue,
+    InstrumentDefinition,
+    InstrumentStatusMsg,
+    Mark,
+    MdLogon,
+    MdLogonAck,
+    MdLogonReject,
+    OptionForward,
+    RefFixingEntry,
+    RefForwardEntry,
+    RefSnapshot,
+    ReleaseEnd,
+    RunEnded,
+    RunStatus,
+    SbeMdClient,
+    SbeMdMessage,
+    Settlement,
+    Subscribe,
+    SubscribeAck,
+    SubscribeReject,
+    Trade,
+    Unsubscribe,
+    decode_md,
+    encode_md,
+)
+from xynthex.types import Dec128, MdScope
+
+
+def test_all_sbe_md_templates_round_trip_and_block_lengths() -> None:
+    d001 = Dec128.from_decimal(Decimal("0.001"))
+    d01 = Dec128.from_decimal(Decimal("0.01"))
+    d100 = Dec128.from_decimal(Decimal("100.00"))
+    d1 = Dec128.from_decimal(Decimal("1"))
+
+    cases: list[tuple[SbeMdMessage, int, int]] = [
+        (MdLogon(token="tok.sig"), 1, 0),
+        (MdLogonAck(1, 3, 5000, 64, 6, d001), 2, 37),
+        (MdLogonReject(reason=28), 3, 2),
+        (Subscribe(request_id=1, scope=0, instruments=(1, 2, 3)), 4, 5),
+        (Unsubscribe(request_id=2, scope=1, instruments=()), 5, 5),
+        (SubscribeAck(request_id=1), 6, 4),
+        (SubscribeReject(request_id=3, reason=0, instrument=999), 7, 10),
+        (
+            InstrumentDefinition(
+                feed_seq=1,
+                release_t=100,
+                def_seq=1,
+                event_t=100,
+                instrument=1,
+                symbol="XYZ-USDC",
+                kind=0,
+                underlying="XYZ",
+                quote="USDC",
+                settlement="USDC",
+                contract_size=d1,
+                tick=d01,
+                lot=d001,
+                min_qty=1,
+                max_qty=1_000_000,
+                fee_schedule=0,
+                expiry=0,
+                listing_time=100,
+                strike=Dec128.zero(),
+                put_call=0,
+                status=0,
+            ),
+            8,
+            199,
+        ),
+        (InstrumentStatusMsg(2, 200, 2, 200, 1, 1), 9, 37),
+        (
+            BookSnapshot(
+                feed_seq=3,
+                release_t=300,
+                instrument=1,
+                inst_seq=10,
+                part=0,
+                last_part=True,
+                levels=(BookLevel(0, 10000, 50), BookLevel(1, 10005, 40)),
+            ),
+            10,
+            33,
+        ),
+        (
+            BookDelta(
+                feed_seq=4,
+                release_t=400,
+                instrument=1,
+                inst_seq=11,
+                part=0,
+                last_part=True,
+                levels=(BookLevel(0, 10001, 25),),
+            ),
+            11,
+            33,
+        ),
+        (Trade(5, 500, 1, 12, 500, 99, 10005, 10, 0), 12, 69),
+        (Mark(6, 600, 1, 13, 600, d100, True, 5000), 13, 62),
+        (FundingRate(7, 700, 2, 14, 700, d001, d001, d001, d100), 14, 104),
+        (IndexValue(8, 800, 1, 800, d100, False), 15, 50),
+        (OptionForward(9, 900, 2, 900, 1_700_000_000, d100), 16, 57),
+        (Fixing(10, 1000, 3, 1000, 1_700_000_000, 5, d100), 17, 65),
+        (Settlement(11, 1100, 4, 1100, 1_700_000_000, d100), 18, 57),
+        (
+            RefSnapshot(
+                feed_seq=12,
+                release_t=1200,
+                ref_seq=5,
+                index_event_t=1200,
+                index_value=d100,
+                index_stale=False,
+                has_index=True,
+                forwards=(RefForwardEntry(1_700_000_000, 1200, d100),),
+                fixings=(RefFixingEntry(1_700_000_000, 5, d100),),
+            ),
+            19,
+            51,
+        ),
+        (ReleaseEnd(13, 1300), 20, 16),
+        (Heartbeat(14, 1400), 21, 16),
+        (RunStatus(d1, 5000, 0, False), 22, 34),
+        (RunEnded(15), 23, 8),
+        (DefinitionsEnd(1, 5), 24, 12),
+    ]
+
+    for msg, expected_tid, expected_blk in cases:
+        raw = encode_md(msg)
+        hdr = decode_sbe_header(raw)
+        assert hdr.schema_id == APP_SCHEMA_ID
+        assert hdr.version == APP_SCHEMA_VERSION
+        assert hdr.template_id == expected_tid
+        assert hdr.block_length == expected_blk
+        assert decode_md(raw) == msg
+
+
+async def test_sbe_md_client_loopback_handshake_and_subscribe() -> None:
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            assert logon.token == "md-token"
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+
+            prefix2 = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            sub = decode_md(await reader.readexactly(decode_md_length(prefix2)))
+            assert isinstance(sub, Subscribe)
+            assert sub.instruments == (1, 2)
+            writer.write(encode_md_frame(encode_md(SubscribeAck(request_id=sub.request_id))))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(token="md-token", host="127.0.0.1", port=port, ssl_context=False) as md,
+    ):
+        ack = await md.connect()
+        assert ack.feed == 1
+        assert ack.xyz_quantum.to_decimal() == Decimal("0.001")
+        await md.subscribe(request_id=9, scope=MdScope.INSTRUMENTS, instruments=[1, 2])
+        reply = await md.read_message()
+        assert reply == SubscribeAck(request_id=9)

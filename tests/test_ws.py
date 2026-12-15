@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: MIT
+"""Tests for WebSocket wire frame builders and decoder."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from xynthex.errors import CodecError
+from xynthex.ws import (
+    WS_MAX_CLIENT_FRAME_BYTES,
+    build_cancel_order,
+    build_cancel_trigger,
+    build_close_session,
+    build_hello,
+    build_new_order,
+    build_open_session,
+    build_place_trigger,
+    build_replace_order,
+    build_report_replay_request,
+    build_subscribe,
+    build_unsubscribe,
+    decode_ws_frame,
+    encode_ws_frame,
+)
+
+
+def test_ws_client_frame_schemas_and_string_encoded_ints() -> None:
+    assert build_hello(token="abc.sig") == {"type": "hello", "protocol": 1, "token": "abc.sig"}
+
+    assert build_subscribe(req_id=1, scope="instruments", instruments=[1, 2]) == {
+        "type": "subscribe",
+        "id": 1,
+        "scope": "instruments",
+        "instruments": [1, 2],
+    }
+    # Non-instrument scopes must omit 'instruments' (deny_unknown_fields on server).
+    assert build_subscribe(req_id=2, scope="account") == {
+        "type": "subscribe",
+        "id": 2,
+        "scope": "account",
+    }
+    assert build_unsubscribe(req_id=3, scope="reference") == {
+        "type": "unsubscribe",
+        "id": 3,
+        "scope": "reference",
+    }
+
+    assert build_open_session(req_id=4, cod="on") == {
+        "type": "openSession",
+        "id": 4,
+        "cod": "on",
+    }
+    assert build_close_session() == {"type": "closeSession"}
+
+    new_ord = build_new_order(
+        req_id=10,
+        cl_ord_id=1001,
+        instrument=1,
+        side="buy",
+        qty=25,
+        ord_type="limit",
+        price=10_000,
+        tif="gtc",
+    )
+    assert new_ord == {
+        "type": "newOrder",
+        "reqId": "10",
+        "clOrdId": "1001",
+        "instrument": 1,
+        "side": "buy",
+        "qty": "25",
+        "ordType": "limit",
+        "price": "10000",
+        "tif": "gtc",
+    }
+
+    assert build_cancel_order(req_id=11, by="clOrdId", cl_ord_id=1001) == {
+        "type": "cancelOrder",
+        "reqId": "11",
+        "by": "clOrdId",
+        "orderId": "0",
+        "clOrdId": "1001",
+    }
+
+    assert build_replace_order(req_id=12, by="orderId", order_id=55, price=10_050, qty=30) == {
+        "type": "replaceOrder",
+        "reqId": "12",
+        "by": "orderId",
+        "orderId": "55",
+        "clOrdId": "0",
+        "price": "10050",
+        "qty": "30",
+    }
+
+    assert build_report_replay_request(req_id=13, from_seq=42) == {
+        "type": "reportReplayRequest",
+        "reqId": "13",
+        "from": "42",
+    }
+
+    trig = build_place_trigger(
+        req_id=14,
+        cl_ord_id=2001,
+        instrument=2,
+        side="sell",
+        qty=10,
+        source="mark",
+        op="atOrBelow",
+        level=9_500,
+        ord_type="market",
+        price=0,
+        tif="",
+        reduce_only=True,
+        oco=2002,
+    )
+    assert trig == {
+        "type": "placeTrigger",
+        "reqId": "14",
+        "clOrdId": "2001",
+        "instrument": 2,
+        "side": "sell",
+        "qty": "10",
+        "source": "mark",
+        "op": "atOrBelow",
+        "level": "9500",
+        "ordType": "market",
+        "price": "0",
+        "tif": "",
+        "reduceOnly": True,
+        "oco": "2002",
+    }
+
+    assert build_cancel_trigger(req_id=15, cl_ord_id=2001) == {
+        "type": "cancelTrigger",
+        "reqId": "15",
+        "clOrdId": "2001",
+    }
+
+
+def test_ws_frame_encode_decode_and_validation() -> None:
+    encoded = encode_ws_frame(build_close_session())
+    assert encoded == '{"type":"closeSession"}'
+
+    decoded = decode_ws_frame(json.dumps({"type": "welcome", "protocol": 1}))
+    assert decoded["type"] == "welcome"
+
+    with pytest.raises(CodecError):
+        build_subscribe(req_id=1, scope="instruments")
+
+    with pytest.raises(CodecError):
+        encode_ws_frame({"type": "hello", "token": "x" * WS_MAX_CLIENT_FRAME_BYTES})
+
+    with pytest.raises(CodecError):
+        decode_ws_frame('{"missingType": 1}')
