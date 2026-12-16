@@ -3,6 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.1.4-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.1.4)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -14,6 +15,15 @@
 Official wire-accurate async Python client library for [Xynthex](https://github.com/quantstratum/xynthex), the deterministic multi-instrument exchange simulator and live trading laboratory by QuantStratum.
 
 `xynthex` implements all five Xynthex gateway protocols in strictly typed async Python (`>=3.13`) with exact `int`, `Decimal`, and `Dec128` arithmetic (zero `float` usage for prices, quantities, marks, or cash balances). Authenticate with a single unified Ed25519 API key from [xynthex.quantstratum.com](https://xynthex.quantstratum.com) across REST, WebSocket, FIX 4.4, SBE Order Entry (FIXP), and SBE Market Data.
+
+## Server Compatibility
+
+The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VERSION) and exposed via `xynthex.XYNTHEX_SERVER_VERSION`.
+
+| `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
+|---|---|---|---|---|
+| `0.2.x` | `1.1.4` | `1.1.4` (20 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
+| `0.1.x` | `1.0.12` to `1.0.13` | `1.0.12` (14 paths) | `22617` v3 / FIXP `2748` v0 | `FIX.4.4` |
 
 ## Key Features
 

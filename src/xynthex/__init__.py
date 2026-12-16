@@ -77,6 +77,8 @@ from xynthex.types import (
 )
 from xynthex.ws import WsClient
 
+XYNTHEX_SERVER_VERSION: str = "1.1.4"
+
 __all__ = [
     "DEFAULT_FIX_HOST",
     "DEFAULT_FIX_PORT",
@@ -91,6 +93,7 @@ __all__ = [
     "FIX_BEGIN_STRING",
     "FIX_TARGET_COMP_ID",
     "SOH",
+    "XYNTHEX_SERVER_VERSION",
     "ApiError",
     "AuthConfig",
     "CancelReason",
