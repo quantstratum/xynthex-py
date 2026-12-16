@@ -7,6 +7,7 @@ from decimal import Decimal
 
 import pytest
 
+from xynthex import XYNTHEX_SERVER_VERSION
 from xynthex.errors import CodecError
 from xynthex.types import (
     EXEC_INST_POST_ONLY,
@@ -46,10 +47,10 @@ def test_dec128_rejects_non_finite_and_out_of_range() -> None:
         Dec128(lo=0, hi=0, scale=256)
 
 
-def test_reason_codes_cover_0_through_33() -> None:
+def test_reason_codes_cover_0_through_34() -> None:
     codes = list(ReasonCode)
-    assert len(codes) == 34
-    assert [int(c) for c in codes] == list(range(34))
+    assert len(codes) == 35
+    assert [int(c) for c in codes] == list(range(35))
     assert ReasonCode.UNKNOWN_INSTRUMENT.wire_name == "UnknownInstrument"
     assert ReasonCode.INSUFFICIENT_COLLATERAL.wire_name == "InsufficientCollateral"
     assert ReasonCode.REDUCE_ONLY.wire_name == "ReduceOnly"
@@ -57,6 +58,9 @@ def test_reason_codes_cover_0_through_33() -> None:
     assert ReasonCode.POST_ONLY_WOULD_CROSS.wire_name == "PostOnlyWouldCross"
     assert int(ReasonCode.REDUCE_ONLY_WOULD_INCREASE) == 33
     assert ReasonCode.REDUCE_ONLY_WOULD_INCREASE.wire_name == "ReduceOnlyWouldIncrease"
+    assert int(ReasonCode.UNKNOWN_POSITION) == 34
+    assert ReasonCode.UNKNOWN_POSITION.wire_name == "UnknownPosition"
+    assert XYNTHEX_SERVER_VERSION == "1.2.1"
     for code in codes:
         assert code.wire_name[0].isupper()
 

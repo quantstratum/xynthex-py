@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.1.4-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.1.4)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.1-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.1)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,13 +22,14 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.3.x` | `1.2.1` | `1.2.1` (23 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.2.x` | `1.1.4` | `1.1.4` (20 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.1.x` | `1.0.12` to `1.0.13` | `1.0.12` (14 paths) | `22617` v3 / FIXP `2748` v0 | `FIX.4.4` |
 
 ## Key Features
 
 - **All Five Async TLS Gateways in One Package**:
-  - **REST API** (`RestClient`): Market data, instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, plus full order entry (`place_order`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills`), session management (`session`, `close_session`), and public `/auth/config` discovery.
+  - **REST API** (`RestClient`): Market data, instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, account summary (`account`), paginated & filtered positions with optional Greeks (`positions`, `position`), full order entry (`place_order`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills(from_seq=..., limit=..., adl=...)`), session management (`session`, `close_session`), and public `/auth/config` discovery.
   - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates, order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
   - **FIX 4.4 Order Entry** (`FixClient`): Full tag-value codec and async TLS client with dynamic `SenderCompID` (`ACC<account_id>`), `HeartBtInt (108)` validation, cancel-on-disconnect (`20001`), order entry/cancel/replace with `ExecInst (18)` (`"6"`, `"E"`, `"6 E"`) and `OcoGroup (20021)`, mass cancel (`OrderMassCancelRequest (q)` and `OrderMassCancelReport (r)`), security list, and account report replay (`U1`/`U2`).
   - **SBE Order Entry / FIXP** (`SbeOeClient`): Low-latency binary order management over TLS using 6-byte big-endian SOFH (`0xEB50`), FIXP session layer (Schema `2748` v0, Templates `1..18`), and SBE-OE application messages (Schema `22617` v4, Templates `100..130`, including `NewOrder.exec_inst`, `MassCancel (107)`, and `MassCancelReport (130)`).
@@ -42,8 +43,8 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
   - Ships with `py.typed` and passes `mypy --strict` (`disallow_any_generics`, `no_implicit_reexport`, `warn_unreachable`, `warn_unused_ignores`).
   - Typed dataclasses for FIX messages, FIXP session frames, SBE-MD feed events, SBE-OE order/trigger reports, and `AuthConfig`.
 - **Unified S1 Reason Codes & Exception Hierarchy**:
-  - Complete `ReasonCode` (`IntEnum`) covering all 34 Xynthex S1 reason codes (`0..33`, including `PostOnlyWouldCross` and `ReduceOnlyWouldIncrease`) with canonical PascalCase `.wire_name` lookup.
-  - Clean exception hierarchy rooted at `XynthexError`: `ApiError`, `ProtocolError`, `SessionError`, and `CodecError`.
+  - Complete `ReasonCode` (`IntEnum`) covering all 35 Xynthex S1 reason codes (`0..34`, including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, and `ReasonCode.UNKNOWN_POSITION`) with canonical PascalCase `.wire_name` lookup.
+  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param` and `detail` fields), `ProtocolError`, `SessionError`, and `CodecError`.
 - **Minimal Runtime Dependencies**:
   - Depends only on `httpx>=0.28.1` and `websockets>=15.0.1`.
   - The FIX 4.4, FIXP, SBE-OE, and SBE-MD wire codecs and async TLS transports are implemented purely with the Python standard library (`asyncio`, `ssl`, `struct`).
@@ -72,9 +73,9 @@ flowchart LR
 
 | Module | Role | Key Exports |
 |---|---|---|
-| `xynthex.types` | Default endpoints, exact `Dec128`, S1 `ReasonCode` (`0..33`), wire enums, and `AuthConfig` | `Dec128`, `ReasonCode`, `EXEC_INST_POST_ONLY`, `EXEC_INST_REDUCE_ONLY`, `Side`, `OrdType`, `Tif`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `CancelReason`, `AuthConfig` |
+| `xynthex.types` | Default endpoints, exact `Dec128`, S1 `ReasonCode` (`0..34`), wire enums, and `AuthConfig` | `Dec128`, `ReasonCode`, `EXEC_INST_POST_ONLY`, `EXEC_INST_REDUCE_ONLY`, `Side`, `OrdType`, `Tif`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `CancelReason`, `AuthConfig` |
 | `xynthex.errors` | Typed exception hierarchy for HTTP, session, protocol, and codec failures | `XynthexError`, `ApiError`, `ProtocolError`, `SessionError`, `CodecError` |
-| `xynthex.rest` | Async REST client over `httpx.AsyncClient` with `Decimal` JSON decoding, order entry, mass cancel, triggers, fills, and session management | `RestClient` |
+| `xynthex.rest` | Async REST client over `httpx.AsyncClient` with `Decimal` JSON decoding, account, positions, order entry, mass cancel, triggers, fills (`adl`), and session management | `RestClient` |
 | `xynthex.ws` | Async WebSocket client and compact JSON frame builders with 64 KiB frame validation | `WsClient`, `build_hello`, `build_subscribe`, `build_new_order`, `build_mass_cancel`, `build_place_trigger` |
 | `xynthex.fix` | Async FIX 4.4 TLS client, `BodyLength`/`CheckSum` codec, and typed message parsers | `FixClient`, `FixMessage`, `FixLogonAck`, `FixExecutionReport`, `FixMassCancelReport`, `encode_fix_message`, `decode_fix_message` |
 | `xynthex.sbe.codec` | Low-level SOFH, 4B LE framing, 8B SBE header, repeating groups, `Ticks128`, `Quanta128`, and `Dec128` | `SbeHeader`, `encode_sofh`, `decode_sofh`, `encode_md_frame`, `decode_md_frame`, `encode_dec128`, `decode_dec128` |
@@ -274,7 +275,7 @@ xynthex-py/
 │       ├── __init__.py       # Top-level public API exports
 │       ├── py.typed          # PEP 561 typed package marker
 │       ├── errors.py         # XynthexError hierarchy (Api, Protocol, Session, Codec)
-│       ├── types.py          # Dec128, ReasonCode (0..33), wire enums, AuthConfig
+│       ├── types.py          # Dec128, ReasonCode (0..34), wire enums, AuthConfig
 │       ├── rest.py           # Async REST client (/api/v1/* and /auth/config)
 │       ├── ws.py             # Async WebSocket client and JSON frame builders (/ws)
 │       ├── fix.py            # Async FIX 4.4 TLS client and SOH tag-value codec (:9878)

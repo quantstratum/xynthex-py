@@ -227,3 +227,93 @@ async def test_rest_client_order_reject_and_negative_id_validation() -> None:
 
         with pytest.raises(CodecError):
             await client.order_by_id(-1)
+
+
+async def test_rest_client_api_error_param_and_detail() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/positions/missing":
+            return httpx.Response(
+                404,
+                json={
+                    "reason": "UnknownPosition",
+                    "param": "positionId",
+                    "detail": "position missing not found",
+                },
+            )
+        return httpx.Response(400, json={"reason": "InvalidQuantity"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as exc_info:
+            await client.position("missing")
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.reason == "UnknownPosition"
+        assert exc_info.value.param == "positionId"
+        assert exc_info.value.detail == "position missing not found"
+        assert exc_info.value.path == "/api/v1/positions/missing"
+        assert "positionId" in str(exc_info.value)
+        assert "position missing not found" in str(exc_info.value)
+
+        with pytest.raises(ApiError) as plain_exc:
+            await client.account()
+        assert plain_exc.value.status_code == 400
+        assert plain_exc.value.reason == "InvalidQuantity"
+        assert plain_exc.value.param is None
+        assert plain_exc.value.detail is None
+
+
+async def test_rest_client_v121_account_positions_and_fills_adl() -> None:
+    seen: list[tuple[str, str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.method,
+                request.url.raw_path.decode("ascii").split("?", 1)[0],
+                request.url.query.decode("ascii"),
+                request.headers.get("authorization"),
+            )
+        )
+        return httpx.Response(200, json={"seq": "10", "t": "1700000000"})
+
+    async with RestClient(token="v121-tok", transport=httpx.MockTransport(handler)) as client:
+        await client.account()
+        await client.positions()
+        await client.positions(
+            instrument=1,
+            underlying="XYZ",
+            kind="option",
+            position_ids=["pos-1", "pos-2"],
+            ids=["pos-3", "pos-4"],
+            limit=100,
+            cursor="cur-abc",
+            include_greeks=True,
+        )
+        await client.positions(ids="pos-5,pos-6", include_greeks=False)
+        await client.position("pos-1")
+        await client.position("pos/special", include_greeks=True)
+        await client.position("pos-2", include_greeks=False)
+        await client.fills(from_seq=5, limit=25, adl=True)
+        await client.fills(adl=False)
+
+    assert seen == [
+        ("GET", "/api/v1/account", "", "Bearer v121-tok"),
+        ("GET", "/api/v1/positions", "", "Bearer v121-tok"),
+        (
+            "GET",
+            "/api/v1/positions",
+            "instrument=1&underlying=XYZ&kind=option&positionId=pos-1&positionId=pos-2"
+            "&ids=pos-3%2Cpos-4&limit=100&cursor=cur-abc&includeGreeks=true",
+            "Bearer v121-tok",
+        ),
+        (
+            "GET",
+            "/api/v1/positions",
+            "ids=pos-5%2Cpos-6&includeGreeks=false",
+            "Bearer v121-tok",
+        ),
+        ("GET", "/api/v1/positions/pos-1", "", "Bearer v121-tok"),
+        ("GET", "/api/v1/positions/pos%2Fspecial", "includeGreeks=true", "Bearer v121-tok"),
+        ("GET", "/api/v1/positions/pos-2", "includeGreeks=false", "Bearer v121-tok"),
+        ("GET", "/api/v1/fills", "from=5&limit=25&adl=true", "Bearer v121-tok"),
+        ("GET", "/api/v1/fills", "adl=false", "Bearer v121-tok"),
+    ]

@@ -100,7 +100,7 @@ class Dec128:
 
 
 class ReasonCode(IntEnum):
-    """Unified Xynthex S1 reason codes (0..33)."""
+    """Unified Xynthex S1 reason codes (0..34)."""
 
     UNKNOWN_INSTRUMENT = 0
     NOT_ACTIVE = 1
@@ -136,6 +136,7 @@ class ReasonCode(IntEnum):
     REDUCE_ONLY = 31
     POST_ONLY_WOULD_CROSS = 32
     REDUCE_ONLY_WOULD_INCREASE = 33
+    UNKNOWN_POSITION = 34
 
     @property
     def wire_name(self) -> str:
@@ -178,6 +179,7 @@ _REASON_WIRE_NAMES: dict[ReasonCode, str] = {
     ReasonCode.REDUCE_ONLY: "ReduceOnly",
     ReasonCode.POST_ONLY_WOULD_CROSS: "PostOnlyWouldCross",
     ReasonCode.REDUCE_ONLY_WOULD_INCREASE: "ReduceOnlyWouldIncrease",
+    ReasonCode.UNKNOWN_POSITION: "UnknownPosition",
 }
 
 

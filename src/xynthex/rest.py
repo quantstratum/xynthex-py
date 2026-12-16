@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
+from urllib.parse import quote
 
 import httpx
 
 from xynthex.errors import ApiError, CodecError
 from xynthex.types import DEFAULT_REST_BASE_URL, AuthConfig
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 type JsonDict = dict[str, Any]
+type QueryParams = dict[str, str] | tuple[tuple[str, str], ...]
 type RestSide = Literal["buy", "sell"]
 type RestOrdType = Literal["limit", "market"]
 type RestTif = Literal["gtc", "ioc", "fok"]
@@ -42,15 +47,19 @@ def _decode_json_object(content: bytes, path: str) -> JsonDict:
     return parsed
 
 
-def _extract_error_reason(response: httpx.Response) -> str:
+def _extract_error_info(response: httpx.Response) -> tuple[str, str | None, str | None]:
     try:
         payload = json.loads(response.content.decode("utf-8"))
         if isinstance(payload, dict) and isinstance(payload.get("reason"), str):
-            return str(payload["reason"])
+            raw_param = payload.get("param")
+            raw_detail = payload.get("detail")
+            param = raw_param if isinstance(raw_param, str) else None
+            detail = raw_detail if isinstance(raw_detail, str) else None
+            return str(payload["reason"]), param, detail
     except (UnicodeDecodeError, json.JSONDecodeError):
         pass
     text = response.text.strip()
-    return text if text else f"http {response.status_code}"
+    return (text if text else f"http {response.status_code}"), None, None
 
 
 class RestClient:
@@ -100,7 +109,7 @@ class RestClient:
         path: str,
         *,
         authenticated: bool = True,
-        params: dict[str, str] | None = None,
+        params: QueryParams | None = None,
         json_body: JsonDict | None = None,
     ) -> JsonDict:
         response = await self._client.request(
@@ -111,10 +120,13 @@ class RestClient:
             headers=self._headers(authenticated=authenticated),
         )
         if response.status_code >= 400:
+            reason, param, detail = _extract_error_info(response)
             raise ApiError(
                 status_code=response.status_code,
-                reason=_extract_error_reason(response),
+                reason=reason,
                 path=path,
+                param=param,
+                detail=detail,
             )
         return _decode_json_object(response.content, path)
 
@@ -123,7 +135,7 @@ class RestClient:
         path: str,
         *,
         authenticated: bool = True,
-        params: dict[str, str] | None = None,
+        params: QueryParams | None = None,
     ) -> JsonDict:
         return await self._request("GET", path, authenticated=authenticated, params=params)
 
@@ -242,6 +254,57 @@ class RestClient:
     async def equity(self) -> JsonDict:
         """``GET /api/v1/equity``."""
         return await self._get("/api/v1/equity")
+
+    async def account(self) -> JsonDict:
+        """``GET /api/v1/account``."""
+        return await self._get("/api/v1/account")
+
+    async def positions(
+        self,
+        *,
+        instrument: int | None = None,
+        underlying: str | None = None,
+        kind: str | None = None,
+        position_ids: Sequence[str] | None = None,
+        ids: str | Sequence[str] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        include_greeks: bool | None = None,
+    ) -> JsonDict:
+        """``GET /api/v1/positions``."""
+        params: list[tuple[str, str]] = []
+        if instrument is not None:
+            params.append(("instrument", str(instrument)))
+        if underlying is not None:
+            params.append(("underlying", underlying))
+        if kind is not None:
+            params.append(("kind", kind))
+        if position_ids is not None:
+            for position_id in position_ids:
+                params.append(("positionId", position_id))
+        if ids is not None:
+            ids_value = ids if isinstance(ids, str) else ",".join(ids)
+            params.append(("ids", ids_value))
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        if cursor is not None:
+            params.append(("cursor", cursor))
+        if include_greeks is not None:
+            params.append(("includeGreeks", "true" if include_greeks else "false"))
+        return await self._get("/api/v1/positions", params=tuple(params) if params else None)
+
+    async def position(
+        self,
+        position_id: str,
+        *,
+        include_greeks: bool | None = None,
+    ) -> JsonDict:
+        """``GET /api/v1/positions/{positionId}``."""
+        params: dict[str, str] | None = None
+        if include_greeks is not None:
+            params = {"includeGreeks": "true" if include_greeks else "false"}
+        encoded_id = quote(position_id, safe="")
+        return await self._get(f"/api/v1/positions/{encoded_id}", params=params)
 
     async def orders(self) -> JsonDict:
         """``GET /api/v1/orders``."""
@@ -389,6 +452,8 @@ class RestClient:
         self,
         from_seq: int | None = None,
         limit: int | None = None,
+        *,
+        adl: bool | None = None,
     ) -> JsonDict:
         """``GET /api/v1/fills``."""
         params: dict[str, str] = {}
@@ -396,6 +461,8 @@ class RestClient:
             params["from"] = _u64_str(from_seq, "from")
         if limit is not None:
             params["limit"] = str(limit)
+        if adl is not None:
+            params["adl"] = "true" if adl else "false"
         return await self._get("/api/v1/fills", params=params or None)
 
     async def session(self) -> JsonDict:

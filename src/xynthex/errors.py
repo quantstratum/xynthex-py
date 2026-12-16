@@ -17,12 +17,21 @@ class ApiError(XynthexError):
         reason: str,
         *,
         path: str | None = None,
+        param: str | None = None,
+        detail: str | None = None,
     ) -> None:
         self.status_code = status_code
         self.reason = reason
         self.path = path
+        self.param = param
+        self.detail = detail
         location = f" on {path}" if path else ""
-        super().__init__(f"rest api error {status_code}{location}: {reason}")
+        suffix = ""
+        if param is not None:
+            suffix += f" (param={param})"
+        if detail is not None:
+            suffix += f" - {detail}"
+        super().__init__(f"rest api error {status_code}{location}: {reason}{suffix}")
 
 
 class ProtocolError(XynthexError):
