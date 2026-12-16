@@ -18,11 +18,11 @@ Official wire-accurate async Python client library for [Xynthex](https://github.
 ## Key Features
 
 - **All Five Async TLS Gateways in One Package**:
-  - **REST API** (`RestClient`): Read-only market data, instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, triggers, equity, and public `/auth/config` discovery.
-  - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates, order entry, conditional triggers, and report replay.
-  - **FIX 4.4 Order Entry** (`FixClient`): Full tag-value codec and async TLS client with dynamic `SenderCompID` (`ACC<account_id>`), `HeartBtInt (108)` validation, cancel-on-disconnect (`20001`), order entry/cancel/replace, security list, and account report replay (`U1`/`U2`).
-  - **SBE Order Entry / FIXP** (`SbeOeClient`): Low-latency binary order management over TLS using 6-byte big-endian SOFH (`0xEB50`), FIXP session layer (Schema `2748` v0, Templates `1..18`), and SBE-OE application messages (Schema `22617` v3, Templates `100..129`).
-  - **SBE Market Data** (`SbeMdClient`): Low-latency binary market-data feed over TLS using 4-byte little-endian length-prefixed framing and SBE-MD messages (Schema `22617` v3, Templates `1..24`).
+  - **REST API** (`RestClient`): Market data, instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, plus full order entry (`place_order`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills`), session management (`session`, `close_session`), and public `/auth/config` discovery.
+  - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates, order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
+  - **FIX 4.4 Order Entry** (`FixClient`): Full tag-value codec and async TLS client with dynamic `SenderCompID` (`ACC<account_id>`), `HeartBtInt (108)` validation, cancel-on-disconnect (`20001`), order entry/cancel/replace with `ExecInst (18)` (`"6"`, `"E"`, `"6 E"`) and `OcoGroup (20021)`, mass cancel (`OrderMassCancelRequest (q)` and `OrderMassCancelReport (r)`), security list, and account report replay (`U1`/`U2`).
+  - **SBE Order Entry / FIXP** (`SbeOeClient`): Low-latency binary order management over TLS using 6-byte big-endian SOFH (`0xEB50`), FIXP session layer (Schema `2748` v0, Templates `1..18`), and SBE-OE application messages (Schema `22617` v4, Templates `100..130`, including `NewOrder.exec_inst`, `MassCancel (107)`, and `MassCancelReport (130)`).
+  - **SBE Market Data** (`SbeMdClient`): Low-latency binary market-data feed over TLS using 4-byte little-endian length-prefixed framing and SBE-MD messages (Schema `22617` v4, Templates `1..24`).
 - **Exact `int`, `Decimal`, and `Dec128` Numeric Model**:
   - Zero binary floating-point loss anywhere on the wire or in client state.
   - JSON decoders in REST and WebSocket parse decimal numbers directly with `parse_float=Decimal`, while `u64`/`u128` identifiers, ticks, and lots are serialized as exact strings.
@@ -32,7 +32,7 @@ Official wire-accurate async Python client library for [Xynthex](https://github.
   - Ships with `py.typed` and passes `mypy --strict` (`disallow_any_generics`, `no_implicit_reexport`, `warn_unreachable`, `warn_unused_ignores`).
   - Typed dataclasses for FIX messages, FIXP session frames, SBE-MD feed events, SBE-OE order/trigger reports, and `AuthConfig`.
 - **Unified S1 Reason Codes & Exception Hierarchy**:
-  - Complete `ReasonCode` (`IntEnum`) covering all 32 Xynthex S1 reason codes (`0..31`) with canonical PascalCase `.wire_name` lookup.
+  - Complete `ReasonCode` (`IntEnum`) covering all 34 Xynthex S1 reason codes (`0..33`, including `PostOnlyWouldCross` and `ReduceOnlyWouldIncrease`) with canonical PascalCase `.wire_name` lookup.
   - Clean exception hierarchy rooted at `XynthexError`: `ApiError`, `ProtocolError`, `SessionError`, and `CodecError`.
 - **Minimal Runtime Dependencies**:
   - Depends only on `httpx>=0.28.1` and `websockets>=15.0.1`.
@@ -62,15 +62,15 @@ flowchart LR
 
 | Module | Role | Key Exports |
 |---|---|---|
-| `xynthex.types` | Default endpoints, exact `Dec128`, S1 `ReasonCode` (`0..31`), wire enums, and `AuthConfig` | `Dec128`, `ReasonCode`, `Side`, `OrdType`, `Tif`, `MdScope`, `CodMode`, `OrderRefBy`, `TriggerSource`, `TriggerOp`, `AuthConfig` |
+| `xynthex.types` | Default endpoints, exact `Dec128`, S1 `ReasonCode` (`0..33`), wire enums, and `AuthConfig` | `Dec128`, `ReasonCode`, `EXEC_INST_POST_ONLY`, `EXEC_INST_REDUCE_ONLY`, `Side`, `OrdType`, `Tif`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `CancelReason`, `AuthConfig` |
 | `xynthex.errors` | Typed exception hierarchy for HTTP, session, protocol, and codec failures | `XynthexError`, `ApiError`, `ProtocolError`, `SessionError`, `CodecError` |
-| `xynthex.rest` | Async read-only REST client over `httpx.AsyncClient` with `Decimal` JSON decoding | `RestClient` |
-| `xynthex.ws` | Async WebSocket client and compact JSON frame builders with 64 KiB frame validation | `WsClient`, `build_hello`, `build_subscribe`, `build_new_order`, `build_place_trigger` |
-| `xynthex.fix` | Async FIX 4.4 TLS client, `BodyLength`/`CheckSum` codec, and typed message parsers | `FixClient`, `FixMessage`, `FixLogonAck`, `FixExecutionReport`, `encode_fix_message`, `decode_fix_message` |
+| `xynthex.rest` | Async REST client over `httpx.AsyncClient` with `Decimal` JSON decoding, order entry, mass cancel, triggers, fills, and session management | `RestClient` |
+| `xynthex.ws` | Async WebSocket client and compact JSON frame builders with 64 KiB frame validation | `WsClient`, `build_hello`, `build_subscribe`, `build_new_order`, `build_mass_cancel`, `build_place_trigger` |
+| `xynthex.fix` | Async FIX 4.4 TLS client, `BodyLength`/`CheckSum` codec, and typed message parsers | `FixClient`, `FixMessage`, `FixLogonAck`, `FixExecutionReport`, `FixMassCancelReport`, `encode_fix_message`, `decode_fix_message` |
 | `xynthex.sbe.codec` | Low-level SOFH, 4B LE framing, 8B SBE header, repeating groups, `Ticks128`, `Quanta128`, and `Dec128` | `SbeHeader`, `encode_sofh`, `decode_sofh`, `encode_md_frame`, `decode_md_frame`, `encode_dec128`, `decode_dec128` |
 | `xynthex.sbe.fixp` | FIXP session layer codecs (Schema `2748` v0, Templates `1..18`) | `Negotiate`, `NegotiationResponse`, `Establish`, `EstablishmentAck`, `Terminate`, `UnsequencedHeartbeat` |
-| `xynthex.sbe.md` | SBE Market Data codecs (Schema `22617` v3, Templates `1..24`) and async TLS client | `SbeMdClient`, `MdLogon`, `MdLogonAck`, `Subscribe`, `BookSnapshot`, `BookDelta`, `Trade`, `Mark`, `RefSnapshot` |
-| `xynthex.sbe.oe` | SBE Order Entry codecs (Schema `22617` v3, Templates `100..129`) and async FIXP/TLS client | `SbeOeClient`, `Credentials`, `NewOrder`, `CancelOrder`, `ReplaceOrder`, `PlaceTrigger`, `OrderAccepted`, `Fill` |
+| `xynthex.sbe.md` | SBE Market Data codecs (Schema `22617` v4, Templates `1..24`) and async TLS client | `SbeMdClient`, `MdLogon`, `MdLogonAck`, `Subscribe`, `BookSnapshot`, `BookDelta`, `Trade`, `Mark`, `RefSnapshot` |
+| `xynthex.sbe.oe` | SBE Order Entry codecs (Schema `22617` v4, Templates `100..130`) and async FIXP/TLS client | `SbeOeClient`, `Credentials`, `NewOrder`, `CancelOrder`, `ReplaceOrder`, `MassCancel`, `MassCancelReport`, `PlaceTrigger`, `OrderAccepted`, `Fill` |
 
 ## Live Public Instance & Endpoints
 
@@ -82,8 +82,8 @@ A public Xynthex venue is hosted at **[https://xynthex.quantstratum.com](https:/
 | **REST API** | `https://xynthex.quantstratum.com/api/v1/*` | HTTPS JSON (`httpx.AsyncClient`) | `Authorization: Bearer <token>` (`/status` & `/openapi.json` public) | Standard HTTP |
 | **WebSocket** | `wss://xynthex.quantstratum.com/ws` | WSS UTF-8 JSON (`websockets`) | `hello` frame with `token` within 5 s | `65,536` B client frame |
 | **FIX 4.4** | `xynthex.quantstratum.com:9878` | FIX 4.4 over TLS (`SOH` `0x01`, tags `8`/`9`/`10`) | `SenderCompID=ACC<id>`, `Username (553)=<id>`, `Password (554)=<token>` | `BodyLength (9)` framed |
-| **SBE Order Entry** | `xynthex.quantstratum.com:9879` | TLS + 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v3) | SBE `Credentials (100)` inside FIXP `Negotiate` & `Establish` | `4,096` B SOFH frame |
-| **SBE Market Data** | `xynthex.quantstratum.com:9880` | TLS + 4B LE length prefix + SBE (`22617` v3) | `MdLogon (1)` with `token` within 5 s | `65,536` B payload |
+| **SBE Order Entry** | `xynthex.quantstratum.com:9879` | TLS + 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v4) | SBE `Credentials (100)` inside FIXP `Negotiate` & `Establish` | `4,096` B SOFH frame |
+| **SBE Market Data** | `xynthex.quantstratum.com:9880` | TLS + 4B LE length prefix + SBE (`22617` v4) | `MdLogon (1)` with `token` within 5 s | `65,536` B payload |
 
 ## Exact Units & Wire Numeric Model
 
@@ -264,7 +264,7 @@ xynthex-py/
 │       ├── __init__.py       # Top-level public API exports
 │       ├── py.typed          # PEP 561 typed package marker
 │       ├── errors.py         # XynthexError hierarchy (Api, Protocol, Session, Codec)
-│       ├── types.py          # Dec128, ReasonCode (0..31), wire enums, AuthConfig
+│       ├── types.py          # Dec128, ReasonCode (0..33), wire enums, AuthConfig
 │       ├── rest.py           # Async REST client (/api/v1/* and /auth/config)
 │       ├── ws.py             # Async WebSocket client and JSON frame builders (/ws)
 │       ├── fix.py            # Async FIX 4.4 TLS client and SOH tag-value codec (:9878)
@@ -272,8 +272,8 @@ xynthex-py/
 │           ├── __init__.py   # SBE subpackage exports
 │           ├── codec.py      # SOFH, 4B LE framing, SBE header, Ticks128, Quanta128, Dec128
 │           ├── fixp.py       # FIXP session codecs (Schema 2748 v0, Templates 1..18)
-│           ├── md.py         # SBE-MD codecs (Schema 22617 v3, Templates 1..24) + SbeMdClient
-│           └── oe.py         # SBE-OE codecs (Schema 22617 v3, Templates 100..129) + SbeOeClient
+│           ├── md.py         # SBE-MD codecs (Schema 22617 v4, Templates 1..24) + SbeMdClient
+│           └── oe.py         # SBE-OE codecs (Schema 22617 v4, Templates 100..130) + SbeOeClient
 ├── tests/                    # Wire-accurate unit tests across all five protocols
 ├── rules/
 │   └── global_rules.md       # Project engineering and typing rules

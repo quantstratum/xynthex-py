@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE 1.0, FIXP (Schema 2748 v0), SBE-MD, and SBE-OE (Schema 22617 v3) support."""
+"""SBE 1.0, FIXP (Schema 2748 v0), SBE-MD, and SBE-OE (Schema 22617 v4) support."""
 
 from __future__ import annotations
 
@@ -106,6 +106,8 @@ from xynthex.sbe.oe import (
     EdgeReject,
     Fill,
     LiquidationStatus,
+    MassCancel,
+    MassCancelReport,
     NewOrder,
     OrderAccepted,
     OrderDone,
@@ -177,6 +179,8 @@ __all__ = [
     "InstrumentStatusMsg",
     "LiquidationStatus",
     "Mark",
+    "MassCancel",
+    "MassCancelReport",
     "MdLogon",
     "MdLogonAck",
     "MdLogonReject",

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Tests for all SBE-MD templates (Schema 22617, Version 3, IDs 1..24) and SbeMdClient."""
+"""Tests for all SBE-MD templates (Schema 22617, Version 4, IDs 1..24) and SbeMdClient."""
 
 from __future__ import annotations
 

@@ -18,6 +18,9 @@ DEFAULT_SBE_OE_PORT: int = 9879
 DEFAULT_SBE_MD_HOST: str = "xynthex.quantstratum.com"
 DEFAULT_SBE_MD_PORT: int = 9880
 
+EXEC_INST_POST_ONLY: int = 0x01
+EXEC_INST_REDUCE_ONLY: int = 0x02
+
 U64_MASK: int = (1 << 64) - 1
 U64_MAX: int = U64_MASK
 I64_MIN: int = -(1 << 63)
@@ -97,7 +100,7 @@ class Dec128:
 
 
 class ReasonCode(IntEnum):
-    """Unified Xynthex S1 reason codes (0..31)."""
+    """Unified Xynthex S1 reason codes (0..33)."""
 
     UNKNOWN_INSTRUMENT = 0
     NOT_ACTIVE = 1
@@ -131,6 +134,8 @@ class ReasonCode(IntEnum):
     UNKNOWN_ACCOUNT = 29
     NOT_EXTERNAL = 30
     REDUCE_ONLY = 31
+    POST_ONLY_WOULD_CROSS = 32
+    REDUCE_ONLY_WOULD_INCREASE = 33
 
     @property
     def wire_name(self) -> str:
@@ -171,6 +176,8 @@ _REASON_WIRE_NAMES: dict[ReasonCode, str] = {
     ReasonCode.UNKNOWN_ACCOUNT: "UnknownAccount",
     ReasonCode.NOT_EXTERNAL: "NotExternal",
     ReasonCode.REDUCE_ONLY: "ReduceOnly",
+    ReasonCode.POST_ONLY_WOULD_CROSS: "PostOnlyWouldCross",
+    ReasonCode.REDUCE_ONLY_WOULD_INCREASE: "ReduceOnlyWouldIncrease",
 }
 
 
@@ -290,6 +297,29 @@ class CancelReason(IntEnum):
     AUTO_DELEVERAGE = 7
     REPLACE_REJECTED = 8
     SESSION_CLOSE = 9
+    REDUCE_ONLY = 10
+
+
+class MassCancelScope(IntEnum):
+    """Mass-cancel scope (SBE wire values)."""
+
+    ALL = 0
+    INSTRUMENT = 1
+
+
+class MassCancelSide(IntEnum):
+    """Mass-cancel side filter (SBE wire values)."""
+
+    BUY = 0
+    SELL = 1
+    BOTH = 2
+
+
+class MassCancelOutcome(IntEnum):
+    """Mass-cancel report outcome (SBE wire values)."""
+
+    APPLIED = 0
+    REJECTED = 1
 
 
 class CloseReason(IntEnum):

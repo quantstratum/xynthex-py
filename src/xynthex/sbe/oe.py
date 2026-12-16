@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE Order Entry codecs (Schema 22617 v3, Templates 100..129) and async FIXP/TLS client."""
+"""SBE Order Entry codecs (Schema 22617 v4, Templates 100..130) and async FIXP/TLS client."""
 
 from __future__ import annotations
 
@@ -51,6 +51,8 @@ from xynthex.types import (
     CodMode,
     Dec128,
     FixpFlow,
+    MassCancelScope,
+    MassCancelSide,
     OrderRefBy,
     OrdType,
     Side,
@@ -69,6 +71,7 @@ TEMPLATE_REPLACE_ORDER: int = 103
 TEMPLATE_REPORT_REPLAY_REQUEST: int = 104
 TEMPLATE_PLACE_TRIGGER: int = 105
 TEMPLATE_CANCEL_TRIGGER: int = 106
+TEMPLATE_MASS_CANCEL: int = 107
 
 TEMPLATE_SESSION_INFO: int = 110
 TEMPLATE_ORDER_ACCEPTED: int = 111
@@ -90,6 +93,7 @@ TEMPLATE_TRIGGER_REJECTED: int = 126
 TEMPLATE_TRIGGER_FIRED: int = 127
 TEMPLATE_TRIGGER_CANCELLED: int = 128
 TEMPLATE_TRIGGER_DEFERRED: int = 129
+TEMPLATE_MASS_CANCEL_REPORT: int = 130
 
 _S_RPT_HDR = struct.Struct("<QQIQIB")  # 33 bytes
 _S_ORD_PART = struct.Struct("<QQIBQ")  # 29 bytes (offsets 33..61)
@@ -133,7 +137,7 @@ class Credentials:
 
 @dataclass(frozen=True, slots=True)
 class NewOrder:
-    """NewOrder (template 101, block 39)."""
+    """NewOrder (template 101, block 40)."""
 
     cl_ord_id: int
     instrument: int
@@ -142,6 +146,7 @@ class NewOrder:
     ord_type: int
     price: int
     tif: int
+    exec_inst: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +199,16 @@ class CancelTrigger:
     """CancelTrigger (template 106, block 8)."""
 
     cl_ord_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class MassCancel:
+    """MassCancel (template 107, block 7)."""
+
+    scope: int
+    instrument: int
+    side: int
+    triggers: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +424,23 @@ class TriggerDeferred:
     trigger_id: int
 
 
+@dataclass(frozen=True, slots=True)
+class MassCancelReport:
+    """MassCancelReport (template 130, block 63)."""
+
+    report: ReportHeader
+    req_ref: int
+    req_session: int
+    scope: int
+    instrument: int
+    side: int
+    triggers: bool
+    outcome: int
+    orders: int
+    triggers_cancelled: int
+    reason: int
+
+
 type SbeOeMessage = (
     Credentials
     | NewOrder
@@ -417,6 +449,7 @@ type SbeOeMessage = (
     | ReportReplayRequest
     | PlaceTrigger
     | CancelTrigger
+    | MassCancel
     | SessionInfo
     | OrderAccepted
     | OrderRejected
@@ -437,6 +470,7 @@ type SbeOeMessage = (
     | TriggerFired
     | TriggerCancelled
     | TriggerDeferred
+    | MassCancelReport
 )
 
 type SbeOeWireMessage = FixpMessage | SbeOeMessage
@@ -515,10 +549,10 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         )
     if isinstance(msg, NewOrder):
         return (
-            _header(39, TEMPLATE_NEW_ORDER)
+            _header(40, TEMPLATE_NEW_ORDER)
             + struct.pack("<QIBQB", msg.cl_ord_id, msg.instrument, msg.side, msg.qty, msg.ord_type)
             + encode_ticks128(msg.price)
-            + struct.pack("<B", msg.tif)
+            + struct.pack("<BB", msg.tif, msg.exec_inst)
         )
     if isinstance(msg, CancelOrder):
         return _header(17, TEMPLATE_CANCEL_ORDER) + struct.pack(
@@ -552,6 +586,10 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         )
     if isinstance(msg, CancelTrigger):
         return _header(8, TEMPLATE_CANCEL_TRIGGER) + struct.pack("<Q", msg.cl_ord_id)
+    if isinstance(msg, MassCancel):
+        return _header(7, TEMPLATE_MASS_CANCEL) + struct.pack(
+            "<BIBB", msg.scope, msg.instrument, msg.side, 1 if msg.triggers else 0
+        )
     if isinstance(msg, SessionInfo):
         return (
             _header(30, TEMPLATE_SESSION_INFO)
@@ -691,11 +729,29 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
             + _encode_rpt_hdr(msg.report)
             + struct.pack("<Q", msg.trigger_id)
         )
+    if isinstance(msg, MassCancelReport):
+        return (
+            _header(63, TEMPLATE_MASS_CANCEL_REPORT)
+            + _encode_rpt_hdr(msg.report)
+            + struct.pack(
+                "<QIBIBBBIIH",
+                msg.req_ref,
+                msg.req_session,
+                msg.scope,
+                msg.instrument,
+                msg.side,
+                1 if msg.triggers else 0,
+                msg.outcome,
+                msg.orders,
+                msg.triggers_cancelled,
+                msg.reason,
+            )
+        )
     raise CodecError(f"unsupported sbe-oe message type: {type(msg).__name__}")
 
 
 def decode_oe(buf: bytes) -> SbeOeMessage:
-    """Decode an SBE-OE message (schema 22617, templates 100..129)."""
+    """Decode an SBE-OE message (schema 22617, templates 100..130)."""
     hdr = decode_sbe_header(buf, 0)
     if hdr.schema_id != APP_SCHEMA_ID:
         raise CodecError(f"unexpected sbe-oe schema id: {hdr.schema_id} (expected {APP_SCHEMA_ID})")
@@ -714,6 +770,11 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         cl_ord_id, inst, side, qty, ord_type = struct.unpack_from("<QIBQB", buf, body)
         price = decode_ticks128(buf, body + 22)
         (tif,) = struct.unpack_from("<B", buf, body + 38)
+        if hdr.block_length >= 40:
+            require_bytes(buf, body, 40, "NewOrder")
+            (exec_inst,) = struct.unpack_from("<B", buf, body + 39)
+        else:
+            exec_inst = 0
         return NewOrder(
             cl_ord_id=cl_ord_id,
             instrument=inst,
@@ -722,6 +783,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             ord_type=ord_type,
             price=price,
             tif=tif,
+            exec_inst=exec_inst,
         )
     if tid == TEMPLATE_CANCEL_ORDER:
         require_bytes(buf, body, 17, "CancelOrder")
@@ -762,6 +824,10 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         require_bytes(buf, body, 8, "CancelTrigger")
         (cl_ord_id,) = struct.unpack_from("<Q", buf, body)
         return CancelTrigger(cl_ord_id=cl_ord_id)
+    if tid == TEMPLATE_MASS_CANCEL:
+        require_bytes(buf, body, 7, "MassCancel")
+        scope, inst, side, triggers = struct.unpack_from("<BIBB", buf, body)
+        return MassCancel(scope=scope, instrument=inst, side=side, triggers=bool(triggers))
     if tid == TEMPLATE_SESSION_INFO:
         require_bytes(buf, body, 30, "SessionInfo")
         session, account, cod, cash_dec = struct.unpack_from("<IIBI", buf, body)
@@ -946,6 +1012,34 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         rpt = _decode_rpt_hdr(buf, body)
         (trig_id,) = struct.unpack_from("<Q", buf, body + 33)
         return TriggerDeferred(report=rpt, trigger_id=trig_id)
+    if tid == TEMPLATE_MASS_CANCEL_REPORT:
+        require_bytes(buf, body, 63, "MassCancelReport")
+        rpt = _decode_rpt_hdr(buf, body)
+        (
+            req_ref,
+            req_session,
+            scope,
+            inst,
+            side,
+            triggers,
+            outcome,
+            orders,
+            triggers_cancelled,
+            reason,
+        ) = struct.unpack_from("<QIBIBBBIIH", buf, body + 33)
+        return MassCancelReport(
+            report=rpt,
+            req_ref=req_ref,
+            req_session=req_session,
+            scope=scope,
+            instrument=inst,
+            side=side,
+            triggers=bool(triggers),
+            outcome=outcome,
+            orders=orders,
+            triggers_cancelled=triggers_cancelled,
+            reason=reason,
+        )
 
     raise CodecError(f"unknown sbe-oe template id: {tid}")
 
@@ -1111,6 +1205,7 @@ class SbeOeClient:
         ord_type: OrdType | int,
         price: int,
         tif: Tif | int,
+        exec_inst: int = 0,
     ) -> int:
         """Send ``NewOrder (101)``."""
         return await self.send_app_message(
@@ -1122,6 +1217,7 @@ class SbeOeClient:
                 ord_type=int(ord_type),
                 price=price,
                 tif=int(tif),
+                exec_inst=exec_inst,
             )
         )
 
@@ -1198,6 +1294,24 @@ class SbeOeClient:
     async def cancel_trigger(self, *, cl_ord_id: int) -> int:
         """Send ``CancelTrigger (106)``."""
         return await self.send_app_message(CancelTrigger(cl_ord_id=cl_ord_id))
+
+    async def mass_cancel(
+        self,
+        *,
+        scope: MassCancelScope | int = MassCancelScope.ALL,
+        instrument: int = 0,
+        side: MassCancelSide | int = MassCancelSide.BOTH,
+        triggers: bool = False,
+    ) -> int:
+        """Send ``MassCancel (107)``."""
+        return await self.send_app_message(
+            MassCancel(
+                scope=int(scope),
+                instrument=instrument,
+                side=int(side),
+                triggers=triggers,
+            )
+        )
 
     async def read_message(self) -> SbeOeWireMessage:
         """Read and decode the next SOFH-framed FIXP or SBE-OE message."""

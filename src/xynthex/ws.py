@@ -103,9 +103,11 @@ def build_new_order(
     ord_type: WsOrdType,
     price: int,
     tif: WsTif,
+    post_only: bool = False,
+    reduce_only: bool = False,
 ) -> WsFrame:
     """Build a ``newOrder`` client frame."""
-    return {
+    frame: WsFrame = {
         "type": "newOrder",
         "reqId": _u64_str(req_id, "reqId"),
         "clOrdId": _u64_str(cl_ord_id, "clOrdId"),
@@ -116,6 +118,32 @@ def build_new_order(
         "price": _u128_str(price, "price"),
         "tif": tif,
     }
+    if post_only:
+        frame["postOnly"] = True
+    if reduce_only:
+        frame["reduceOnly"] = True
+    return frame
+
+
+def build_mass_cancel(
+    *,
+    req_id: int,
+    instrument: int | None = None,
+    side: WsSide | None = None,
+    triggers: bool = False,
+) -> WsFrame:
+    """Build a ``massCancel`` client frame."""
+    frame: WsFrame = {
+        "type": "massCancel",
+        "reqId": _u64_str(req_id, "reqId"),
+    }
+    if instrument is not None:
+        frame["instrument"] = instrument
+    if side is not None:
+        frame["side"] = side
+    if triggers:
+        frame["triggers"] = True
+    return frame
 
 
 def build_cancel_order(
@@ -336,6 +364,8 @@ class WsClient:
         ord_type: WsOrdType,
         price: int,
         tif: WsTif,
+        post_only: bool = False,
+        reduce_only: bool = False,
     ) -> None:
         """Send a ``newOrder`` frame."""
         await self.send_frame(
@@ -348,6 +378,26 @@ class WsClient:
                 ord_type=ord_type,
                 price=price,
                 tif=tif,
+                post_only=post_only,
+                reduce_only=reduce_only,
+            )
+        )
+
+    async def mass_cancel(
+        self,
+        *,
+        req_id: int,
+        instrument: int | None = None,
+        side: WsSide | None = None,
+        triggers: bool = False,
+    ) -> None:
+        """Send a ``massCancel`` frame."""
+        await self.send_frame(
+            build_mass_cancel(
+                req_id=req_id,
+                instrument=instrument,
+                side=side,
+                triggers=triggers,
             )
         )
 

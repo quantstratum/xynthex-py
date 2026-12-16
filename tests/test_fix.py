@@ -18,6 +18,7 @@ from xynthex.fix import (
     FixLiquidationReport,
     FixLogonAck,
     FixLogout,
+    FixMassCancelReport,
     FixOrderCancelReject,
     FixReject,
     FixSecurityList,
@@ -111,6 +112,56 @@ def test_fix_parse_all_server_message_types() -> None:
     assert isinstance(mk("U2", [(20003, "ar1"), (58, "done")]), FixAccountReportStatus)
     assert isinstance(mk("U3", [(58, "liquidating")]), FixLiquidationReport)
 
+    mcr = mk(
+        "r",
+        [
+            (11, "200"),
+            (37, "NONE"),
+            (530, "1"),
+            (531, "1"),
+            (533, "4"),
+            (55, "XYZ-USDC"),
+            (48, "1"),
+            (22, "8"),
+            (54, "1"),
+            (20002, "55"),
+            (20006, "7"),
+            (20003, "ar9"),
+        ],
+    )
+    assert isinstance(mcr, FixMassCancelReport)
+    assert mcr.cl_ord_id == "200"
+    assert mcr.order_id == "NONE"
+    assert mcr.mass_cancel_request_type == "1"
+    assert mcr.mass_cancel_response == "1"
+    assert mcr.total_affected_orders == 4
+    assert mcr.symbol == "XYZ-USDC"
+    assert mcr.security_id == "1"
+    assert mcr.side == "1"
+    assert mcr.account_seq == 55
+    assert mcr.owner_session == 7
+    assert mcr.req_id == "ar9"
+
+    mcr_rej = mk(
+        "r",
+        [
+            (11, "201"),
+            (37, "NONE"),
+            (530, "1"),
+            (531, "0"),
+            (532, "1"),
+            (58, "UnknownInstrument"),
+        ],
+    )
+    assert isinstance(mcr_rej, FixMassCancelReport)
+    assert mcr_rej.mass_cancel_response == "0"
+    assert mcr_rej.mass_cancel_reject_reason == 1
+    assert mcr_rej.text == "UnknownInstrument"
+
+    er_oco = mk("8", [(37, "9002"), (11, "1002"), (20021, "777")])
+    assert isinstance(er_oco, FixExecutionReport)
+    assert er_oco.oco_group == 777
+
 
 async def test_fix_client_loopback_session() -> None:
     received: list[str] = []
@@ -134,10 +185,21 @@ async def test_fix_client_loopback_session() -> None:
             writer.write(ack)
             await writer.drain()
 
-            for _ in range(5):
+            for _ in range(7):
                 f = await read_fix_frame(reader)
                 m = decode_fix_message(f)
                 received.append(m.msg_type)
+                if m.msg_type == "D" and m.get(11) == "101":
+                    assert m.get(18) == "6 E"
+                    assert m.get(20021) == "500"
+                if m.msg_type == "q" and m.get(11) == "104":
+                    assert m.get(530) == "1"
+                    assert m.get(55) == "XYZ-USDC"
+                    assert m.get(48) == "1"
+                    assert m.get(22) == "8"
+                    assert m.get(54) == "1"
+                if m.msg_type == "q" and m.get(11) == "105":
+                    assert m.get(530) == "7"
         finally:
             writer.close()
             await writer.wait_closed()
@@ -165,6 +227,8 @@ async def test_fix_client_loopback_session() -> None:
             ord_type="2",
             price=Decimal("100.00"),
             time_in_force="1",
+            exec_inst="6 E",
+            oco_group=500,
         )
         await client.replace_order(
             cl_ord_id=102,
@@ -175,6 +239,22 @@ async def test_fix_client_loopback_session() -> None:
             price=Decimal("100.10"),
         )
         await client.cancel_order(cl_ord_id=103, orig_cl_ord_id=102, side="1")
+        await client.mass_cancel_request(
+            cl_ord_id=104,
+            mass_cancel_request_type="1",
+            symbol="XYZ-USDC",
+            security_id=1,
+            side="1",
+        )
+        await client.mass_cancel_request(cl_ord_id=105, mass_cancel_request_type="7")
         await client.security_list_request(security_req_id="sl1")
         await client.account_report_request(req_id="ar1", from_account_seq=1)
-    assert received == ["A", "D", "G", "F", "x", "U1"]
+    assert received == ["A", "D", "G", "F", "q", "q", "x", "U1"]
+
+
+async def test_fix_mass_cancel_request_validation() -> None:
+    client = FixClient(account_id=7, token="tok")
+    with pytest.raises(CodecError):
+        await client.mass_cancel_request(cl_ord_id=1, mass_cancel_request_type="9")
+    with pytest.raises(CodecError):
+        await client.mass_cancel_request(cl_ord_id=2, mass_cancel_request_type="1")

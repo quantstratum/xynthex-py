@@ -14,6 +14,7 @@ from xynthex.ws import (
     build_cancel_trigger,
     build_close_session,
     build_hello,
+    build_mass_cancel,
     build_new_order,
     build_open_session,
     build_place_trigger,
@@ -154,3 +155,89 @@ def test_ws_frame_encode_decode_and_validation() -> None:
 
     with pytest.raises(CodecError):
         decode_ws_frame('{"missingType": 1}')
+
+
+def test_ws_v114_post_only_reduce_only_and_mass_cancel() -> None:
+    # Default False omits postOnly and reduceOnly.
+    plain = build_new_order(
+        req_id=20,
+        cl_ord_id=1002,
+        instrument=1,
+        side="buy",
+        qty=5,
+        ord_type="limit",
+        price=10_000,
+        tif="gtc",
+    )
+    assert "postOnly" not in plain
+    assert "reduceOnly" not in plain
+
+    flagged = build_new_order(
+        req_id=21,
+        cl_ord_id=1003,
+        instrument=1,
+        side="sell",
+        qty=5,
+        ord_type="limit",
+        price=10_100,
+        tif="gtc",
+        post_only=True,
+        reduce_only=True,
+    )
+    assert flagged["postOnly"] is True
+    assert flagged["reduceOnly"] is True
+
+    assert build_mass_cancel(req_id=22) == {"type": "massCancel", "reqId": "22"}
+    assert build_mass_cancel(req_id=23, instrument=1, side="buy", triggers=True) == {
+        "type": "massCancel",
+        "reqId": "23",
+        "instrument": 1,
+        "side": "buy",
+        "triggers": True,
+    }
+
+    report = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "massCancelReport",
+                "acctSeq": "10",
+                "seq": "20",
+                "index": 0,
+                "t": "123456",
+                "session": 5,
+                "replayed": False,
+                "reqRef": "23",
+                "reqSession": 5,
+                "instrument": 1,
+                "side": "buy",
+                "triggers": True,
+                "orders": 3,
+                "triggersCancelled": 1,
+            }
+        )
+    )
+    assert report["type"] == "massCancelReport"
+    assert report["orders"] == 3
+    assert report["triggersCancelled"] == 1
+
+    rejected = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "massCancelRejected",
+                "acctSeq": "11",
+                "seq": "21",
+                "index": 0,
+                "t": "123457",
+                "session": 5,
+                "replayed": False,
+                "reqRef": "24",
+                "reqSession": 5,
+                "instrument": 999,
+                "side": None,
+                "triggers": False,
+                "reason": "UnknownInstrument",
+            }
+        )
+    )
+    assert rejected["type"] == "massCancelRejected"
+    assert rejected["reason"] == "UnknownInstrument"

@@ -13,6 +13,23 @@ from xynthex.errors import ApiError, CodecError
 from xynthex.types import DEFAULT_REST_BASE_URL, AuthConfig
 
 type JsonDict = dict[str, Any]
+type RestSide = Literal["buy", "sell"]
+type RestOrdType = Literal["limit", "market"]
+type RestTif = Literal["gtc", "ioc", "fok"]
+type RestTriggerSource = Literal["last", "mark", "index"]
+type RestTriggerOp = Literal["atOrAbove", "atOrBelow"]
+
+
+def _u64_str(value: int, field: str) -> str:
+    if value < 0:
+        raise CodecError(f"rest field {field} must be non-negative, got {value}")
+    return str(value)
+
+
+def _u128_str(value: int, field: str) -> str:
+    if value < 0:
+        raise CodecError(f"rest field {field} must be non-negative, got {value}")
+    return str(value)
 
 
 def _decode_json_object(content: bytes, path: str) -> JsonDict:
@@ -37,7 +54,7 @@ def _extract_error_reason(response: httpx.Response) -> str:
 
 
 class RestClient:
-    """Async client for the read-only Xynthex REST API."""
+    """Async client for the Xynthex REST API."""
 
     def __init__(
         self,
@@ -77,16 +94,20 @@ class RestClient:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
-    async def _get(
+    async def _request(
         self,
+        method: str,
         path: str,
         *,
         authenticated: bool = True,
         params: dict[str, str] | None = None,
+        json_body: JsonDict | None = None,
     ) -> JsonDict:
-        response = await self._client.get(
+        response = await self._client.request(
+            method,
             path,
             params=params,
+            json=json_body,
             headers=self._headers(authenticated=authenticated),
         )
         if response.status_code >= 400:
@@ -96,6 +117,39 @@ class RestClient:
                 path=path,
             )
         return _decode_json_object(response.content, path)
+
+    async def _get(
+        self,
+        path: str,
+        *,
+        authenticated: bool = True,
+        params: dict[str, str] | None = None,
+    ) -> JsonDict:
+        return await self._request("GET", path, authenticated=authenticated, params=params)
+
+    async def _post(
+        self,
+        path: str,
+        *,
+        json_body: JsonDict | None = None,
+    ) -> JsonDict:
+        return await self._request("POST", path, json_body=json_body)
+
+    async def _put(
+        self,
+        path: str,
+        *,
+        json_body: JsonDict | None = None,
+    ) -> JsonDict:
+        return await self._request("PUT", path, json_body=json_body)
+
+    async def _delete(
+        self,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> JsonDict:
+        return await self._request("DELETE", path, params=params)
 
     async def auth_config(self) -> AuthConfig:
         """Fetch public gateway endpoint discovery from ``GET /auth/config``."""
@@ -188,6 +242,169 @@ class RestClient:
     async def equity(self) -> JsonDict:
         """``GET /api/v1/equity``."""
         return await self._get("/api/v1/equity")
+
+    async def orders(self) -> JsonDict:
+        """``GET /api/v1/orders``."""
+        return await self._get("/api/v1/orders")
+
+    async def place_order(
+        self,
+        *,
+        cl_ord_id: int,
+        instrument: int,
+        side: RestSide,
+        qty: int,
+        ord_type: RestOrdType,
+        price: int | None = None,
+        tif: RestTif | None = None,
+        post_only: bool = False,
+        reduce_only: bool = False,
+    ) -> JsonDict:
+        """``POST /api/v1/orders`` (accepts HTTP 200 and 202)."""
+        body: JsonDict = {
+            "clOrdId": _u64_str(cl_ord_id, "clOrdId"),
+            "instrument": instrument,
+            "side": side,
+            "qty": _u64_str(qty, "qty"),
+            "ordType": ord_type,
+        }
+        if price is not None:
+            body["price"] = _u128_str(price, "price")
+        if tif is not None:
+            body["tif"] = tif
+        if post_only:
+            body["postOnly"] = True
+        if reduce_only:
+            body["reduceOnly"] = True
+        return await self._post("/api/v1/orders", json_body=body)
+
+    async def mass_cancel_orders(
+        self,
+        instrument: int | None = None,
+        side: RestSide | None = None,
+        triggers: bool = False,
+    ) -> JsonDict:
+        """``DELETE /api/v1/orders`` (accepts HTTP 200 and 202)."""
+        params: dict[str, str] = {}
+        if instrument is not None:
+            params["instrument"] = str(instrument)
+        if side is not None:
+            params["side"] = side
+        if triggers:
+            params["triggers"] = "true"
+        return await self._delete("/api/v1/orders", params=params or None)
+
+    async def order_by_id(self, order_id: int) -> JsonDict:
+        """``GET /api/v1/orders/{orderId}``."""
+        return await self._get(f"/api/v1/orders/{_u64_str(order_id, 'orderId')}")
+
+    async def replace_order_by_id(
+        self,
+        order_id: int,
+        *,
+        price: int,
+        qty: int,
+    ) -> JsonDict:
+        """``PUT /api/v1/orders/{orderId}`` (accepts HTTP 200 and 202)."""
+        body: JsonDict = {
+            "price": _u128_str(price, "price"),
+            "qty": _u64_str(qty, "qty"),
+        }
+        return await self._put(
+            f"/api/v1/orders/{_u64_str(order_id, 'orderId')}",
+            json_body=body,
+        )
+
+    async def cancel_order_by_id(self, order_id: int) -> JsonDict:
+        """``DELETE /api/v1/orders/{orderId}`` (accepts HTTP 200 and 202)."""
+        return await self._delete(f"/api/v1/orders/{_u64_str(order_id, 'orderId')}")
+
+    async def order_by_client_id(self, cl_ord_id: int) -> JsonDict:
+        """``GET /api/v1/client-orders/{clOrdId}``."""
+        return await self._get(f"/api/v1/client-orders/{_u64_str(cl_ord_id, 'clOrdId')}")
+
+    async def replace_order_by_client_id(
+        self,
+        cl_ord_id: int,
+        *,
+        price: int,
+        qty: int,
+    ) -> JsonDict:
+        """``PUT /api/v1/client-orders/{clOrdId}`` (accepts HTTP 200 and 202)."""
+        body: JsonDict = {
+            "price": _u128_str(price, "price"),
+            "qty": _u64_str(qty, "qty"),
+        }
+        return await self._put(
+            f"/api/v1/client-orders/{_u64_str(cl_ord_id, 'clOrdId')}",
+            json_body=body,
+        )
+
+    async def cancel_order_by_client_id(self, cl_ord_id: int) -> JsonDict:
+        """``DELETE /api/v1/client-orders/{clOrdId}`` (accepts HTTP 200 and 202)."""
+        return await self._delete(f"/api/v1/client-orders/{_u64_str(cl_ord_id, 'clOrdId')}")
+
+    async def place_trigger(
+        self,
+        *,
+        cl_ord_id: int,
+        instrument: int,
+        side: RestSide,
+        qty: int,
+        source: RestTriggerSource,
+        op: RestTriggerOp,
+        level: int,
+        ord_type: RestOrdType,
+        price: int | None = None,
+        tif: RestTif | None = None,
+        reduce_only: bool = False,
+        oco: int | None = None,
+    ) -> JsonDict:
+        """``POST /api/v1/triggers`` (accepts HTTP 200 and 202)."""
+        body: JsonDict = {
+            "clOrdId": _u64_str(cl_ord_id, "clOrdId"),
+            "instrument": instrument,
+            "side": side,
+            "qty": _u64_str(qty, "qty"),
+            "source": source,
+            "op": op,
+            "level": _u128_str(level, "level"),
+            "ordType": ord_type,
+        }
+        if price is not None:
+            body["price"] = _u128_str(price, "price")
+        if tif is not None:
+            body["tif"] = tif
+        if reduce_only:
+            body["reduceOnly"] = True
+        if oco is not None:
+            body["oco"] = _u64_str(oco, "oco")
+        return await self._post("/api/v1/triggers", json_body=body)
+
+    async def cancel_trigger(self, cl_ord_id: int) -> JsonDict:
+        """``DELETE /api/v1/triggers/{clOrdId}`` (accepts HTTP 200 and 202)."""
+        return await self._delete(f"/api/v1/triggers/{_u64_str(cl_ord_id, 'clOrdId')}")
+
+    async def fills(
+        self,
+        from_seq: int | None = None,
+        limit: int | None = None,
+    ) -> JsonDict:
+        """``GET /api/v1/fills``."""
+        params: dict[str, str] = {}
+        if from_seq is not None:
+            params["from"] = _u64_str(from_seq, "from")
+        if limit is not None:
+            params["limit"] = str(limit)
+        return await self._get("/api/v1/fills", params=params or None)
+
+    async def session(self) -> JsonDict:
+        """``GET /api/v1/session``."""
+        return await self._get("/api/v1/session")
+
+    async def close_session(self) -> JsonDict:
+        """``DELETE /api/v1/session``."""
+        return await self._delete("/api/v1/session")
 
 
 def _candle_params(

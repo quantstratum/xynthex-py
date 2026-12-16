@@ -8,7 +8,7 @@ import json
 import httpx
 import pytest
 
-from xynthex.errors import ApiError
+from xynthex.errors import ApiError, CodecError
 from xynthex.rest import RestClient
 
 
@@ -92,3 +92,138 @@ async def test_rest_client_raises_api_error_with_reason() -> None:
     assert exc_info.value.status_code == 404
     assert exc_info.value.reason == "UnknownInstrument:999"
     assert exc_info.value.path == "/api/v1/instruments/999"
+
+
+async def test_rest_client_v114_order_entry_triggers_fills_and_session() -> None:
+    seen: list[tuple[str, str, str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body: object = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query.decode("ascii"),
+                body,
+            )
+        )
+        assert request.headers.get("authorization") == "Bearer trade-token"
+        if request.method == "POST" and request.url.path == "/api/v1/orders":
+            return httpx.Response(
+                202, json={"outcome": "pending", "clOrdId": "1001", "reports": []}
+            )
+        return httpx.Response(200, json={"outcome": "accepted", "reports": []})
+
+    async with RestClient(token="trade-token", transport=httpx.MockTransport(handler)) as client:
+        await client.orders()
+        placed = await client.place_order(
+            cl_ord_id=1001,
+            instrument=1,
+            side="buy",
+            qty=25,
+            ord_type="limit",
+            price=10_000,
+            tif="gtc",
+            post_only=True,
+            reduce_only=True,
+        )
+        assert placed["outcome"] == "pending"
+        await client.mass_cancel_orders(instrument=1, side="buy", triggers=True)
+        await client.order_by_id(9001)
+        await client.replace_order_by_id(9001, price=10_050, qty=30)
+        await client.cancel_order_by_id(9001)
+        await client.order_by_client_id(1001)
+        await client.replace_order_by_client_id(1001, price=10_060, qty=20)
+        await client.cancel_order_by_client_id(1001)
+        await client.place_trigger(
+            cl_ord_id=2001,
+            instrument=2,
+            side="sell",
+            qty=10,
+            source="mark",
+            op="atOrBelow",
+            level=9_500,
+            ord_type="limit",
+            price=9_450,
+            tif="gtc",
+            reduce_only=True,
+            oco=2002,
+        )
+        await client.cancel_trigger(2001)
+        await client.fills(from_seq=10, limit=50)
+        await client.session()
+        await client.close_session()
+
+    assert seen[0] == ("GET", "/api/v1/orders", "", None)
+    assert seen[1] == (
+        "POST",
+        "/api/v1/orders",
+        "",
+        {
+            "clOrdId": "1001",
+            "instrument": 1,
+            "side": "buy",
+            "qty": "25",
+            "ordType": "limit",
+            "price": "10000",
+            "tif": "gtc",
+            "postOnly": True,
+            "reduceOnly": True,
+        },
+    )
+    assert seen[2] == ("DELETE", "/api/v1/orders", "instrument=1&side=buy&triggers=true", None)
+    assert seen[3] == ("GET", "/api/v1/orders/9001", "", None)
+    assert seen[4] == ("PUT", "/api/v1/orders/9001", "", {"price": "10050", "qty": "30"})
+    assert seen[5] == ("DELETE", "/api/v1/orders/9001", "", None)
+    assert seen[6] == ("GET", "/api/v1/client-orders/1001", "", None)
+    assert seen[7] == ("PUT", "/api/v1/client-orders/1001", "", {"price": "10060", "qty": "20"})
+    assert seen[8] == ("DELETE", "/api/v1/client-orders/1001", "", None)
+    assert seen[9] == (
+        "POST",
+        "/api/v1/triggers",
+        "",
+        {
+            "clOrdId": "2001",
+            "instrument": 2,
+            "side": "sell",
+            "qty": "10",
+            "source": "mark",
+            "op": "atOrBelow",
+            "level": "9500",
+            "ordType": "limit",
+            "price": "9450",
+            "tif": "gtc",
+            "reduceOnly": True,
+            "oco": "2002",
+        },
+    )
+    assert seen[10] == ("DELETE", "/api/v1/triggers/2001", "", None)
+    assert seen[11] == ("GET", "/api/v1/fills", "from=10&limit=50", None)
+    assert seen[12] == ("GET", "/api/v1/session", "", None)
+    assert seen[13] == ("DELETE", "/api/v1/session", "", None)
+
+
+async def test_rest_client_order_reject_and_negative_id_validation() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json={"outcome": "rejected", "reason": "PostOnlyWouldCross", "reports": []},
+        )
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as exc_info:
+            await client.place_order(
+                cl_ord_id=1,
+                instrument=1,
+                side="buy",
+                qty=1,
+                ord_type="limit",
+                price=100,
+                tif="gtc",
+                post_only=True,
+            )
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.reason == "PostOnlyWouldCross"
+
+        with pytest.raises(CodecError):
+            await client.order_by_id(-1)

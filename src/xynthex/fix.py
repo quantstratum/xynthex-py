@@ -164,6 +164,27 @@ class FixExecutionReport:
     last_px: Decimal | None
     price: Decimal | None
     text: str | None
+    oco_group: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FixMassCancelReport:
+    """Parsed FIX ``OrderMassCancelReport (r)``."""
+
+    raw: FixMessage
+    cl_ord_id: str | None
+    order_id: str | None
+    mass_cancel_request_type: str | None
+    mass_cancel_response: str | None
+    total_affected_orders: int | None
+    mass_cancel_reject_reason: int | None
+    symbol: str | None
+    security_id: str | None
+    side: str | None
+    text: str | None
+    account_seq: int | None
+    owner_session: int | None
+    req_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +254,7 @@ type ParsedFixMessage = (
     | FixTestRequest
     | FixReject
     | FixExecutionReport
+    | FixMassCancelReport
     | FixOrderCancelReject
     | FixBusinessMessageReject
     | FixSecurityList
@@ -352,6 +374,24 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
             last_px=msg.get_decimal(31),
             price=msg.get_decimal(44),
             text=msg.get(58),
+            oco_group=msg.get_int(20021),
+        )
+    if mt == "r":
+        return FixMassCancelReport(
+            raw=msg,
+            cl_ord_id=msg.get(11),
+            order_id=msg.get(37),
+            mass_cancel_request_type=msg.get(530),
+            mass_cancel_response=msg.get(531),
+            total_affected_orders=msg.get_int(533),
+            mass_cancel_reject_reason=msg.get_int(532),
+            symbol=msg.get(55),
+            security_id=msg.get(48),
+            side=msg.get(54),
+            text=msg.get(58),
+            account_seq=msg.get_int(20002),
+            owner_session=msg.get_int(20006),
+            req_id=msg.get(20003),
         )
     if mt == "9":
         return FixOrderCancelReject(
@@ -555,12 +595,15 @@ class FixClient:
         time_in_force: str | None = None,
         exec_inst: str | None = None,
         trigger_source: str | None = None,
+        oco_group: int | None = None,
         account: str | None = None,
         transact_time: str | None = None,
     ) -> int:
         """Send ``NewOrderSingle (D)``."""
         if symbol is None and security_id is None:
             raise CodecError("new_order_single requires symbol (55) and/or security_id (48)")
+        if oco_group is not None and not (0 <= oco_group <= U64_MAX):
+            raise CodecError(f"fix OcoGroup (20021) must be in 0..={U64_MAX}, got {oco_group}")
         fields: list[tuple[int, str]] = [(11, format_fix_cl_ord_id(cl_ord_id))]
         if account is not None:
             fields.append((1, account))
@@ -583,7 +626,43 @@ class FixClient:
             fields.append((18, exec_inst))
         if trigger_source is not None:
             fields.append((20019, trigger_source))
+        if oco_group is not None:
+            fields.append((20021, str(oco_group)))
         return await self.send_fields("D", fields)
+
+    async def mass_cancel_request(
+        self,
+        *,
+        cl_ord_id: int,
+        mass_cancel_request_type: str = "7",
+        symbol: str | None = None,
+        security_id: int | None = None,
+        side: str | None = None,
+        transact_time: str | None = None,
+    ) -> int:
+        """Send ``OrderMassCancelRequest (q)``."""
+        if mass_cancel_request_type not in ("1", "7"):
+            raise CodecError(
+                f"fix MassCancelRequestType (530) must be '1' or '7', "
+                f"got {mass_cancel_request_type!r}"
+            )
+        if mass_cancel_request_type == "1" and symbol is None and security_id is None:
+            raise CodecError(
+                "mass_cancel_request with type '1' requires symbol (55) and/or security_id (48)"
+            )
+        fields: list[tuple[int, str]] = [
+            (11, format_fix_cl_ord_id(cl_ord_id)),
+            (530, mass_cancel_request_type),
+        ]
+        if symbol is not None:
+            fields.append((55, symbol))
+        if security_id is not None:
+            fields.append((48, str(security_id)))
+            fields.append((22, "8"))
+        if side is not None:
+            fields.append((54, side))
+        fields.append((60, format_utc_timestamp() if transact_time is None else transact_time))
+        return await self.send_fields("q", fields)
 
     async def cancel_order(
         self,

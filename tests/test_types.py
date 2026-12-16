@@ -8,7 +8,16 @@ from decimal import Decimal
 import pytest
 
 from xynthex.errors import CodecError
-from xynthex.types import Dec128, ReasonCode
+from xynthex.types import (
+    EXEC_INST_POST_ONLY,
+    EXEC_INST_REDUCE_ONLY,
+    CancelReason,
+    Dec128,
+    MassCancelOutcome,
+    MassCancelScope,
+    MassCancelSide,
+    ReasonCode,
+)
 
 
 def test_dec128_round_trip_positive_negative_and_wide() -> None:
@@ -37,12 +46,30 @@ def test_dec128_rejects_non_finite_and_out_of_range() -> None:
         Dec128(lo=0, hi=0, scale=256)
 
 
-def test_reason_codes_cover_0_through_31() -> None:
+def test_reason_codes_cover_0_through_33() -> None:
     codes = list(ReasonCode)
-    assert len(codes) == 32
-    assert [int(c) for c in codes] == list(range(32))
+    assert len(codes) == 34
+    assert [int(c) for c in codes] == list(range(34))
     assert ReasonCode.UNKNOWN_INSTRUMENT.wire_name == "UnknownInstrument"
     assert ReasonCode.INSUFFICIENT_COLLATERAL.wire_name == "InsufficientCollateral"
     assert ReasonCode.REDUCE_ONLY.wire_name == "ReduceOnly"
+    assert int(ReasonCode.POST_ONLY_WOULD_CROSS) == 32
+    assert ReasonCode.POST_ONLY_WOULD_CROSS.wire_name == "PostOnlyWouldCross"
+    assert int(ReasonCode.REDUCE_ONLY_WOULD_INCREASE) == 33
+    assert ReasonCode.REDUCE_ONLY_WOULD_INCREASE.wire_name == "ReduceOnlyWouldIncrease"
     for code in codes:
         assert code.wire_name[0].isupper()
+
+
+def test_v114_cancel_reason_exec_inst_and_mass_cancel_enums() -> None:
+    assert int(CancelReason.REDUCE_ONLY) == 10
+    assert EXEC_INST_POST_ONLY == 0x01
+    assert EXEC_INST_REDUCE_ONLY == 0x02
+    assert (EXEC_INST_POST_ONLY | EXEC_INST_REDUCE_ONLY) == 0x03
+    assert int(MassCancelScope.ALL) == 0
+    assert int(MassCancelScope.INSTRUMENT) == 1
+    assert int(MassCancelSide.BUY) == 0
+    assert int(MassCancelSide.SELL) == 1
+    assert int(MassCancelSide.BOTH) == 2
+    assert int(MassCancelOutcome.APPLIED) == 0
+    assert int(MassCancelOutcome.REJECTED) == 1

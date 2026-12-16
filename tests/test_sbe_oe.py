@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: MIT
-"""Tests for all SBE-OE templates (Schema 22617, Version 3, IDs 100..129) and SbeOeClient."""
+"""Tests for all SBE-OE templates (Schema 22617, Version 4, IDs 100..130) and SbeOeClient."""
 
 from __future__ import annotations
 
 import asyncio
+import struct
 from decimal import Decimal
 
 from xynthex.sbe.codec import (
     SOFH_HEADER_LEN,
+    SbeHeader,
     decode_sbe_header,
     decode_sofh_header,
+    encode_sbe_header,
     encode_sofh,
+    encode_ticks128,
 )
 from xynthex.sbe.fixp import (
     Establish,
@@ -30,6 +34,8 @@ from xynthex.sbe.oe import (
     EdgeReject,
     Fill,
     LiquidationStatus,
+    MassCancel,
+    MassCancelReport,
     NewOrder,
     OrderAccepted,
     OrderDone,
@@ -57,7 +63,18 @@ from xynthex.sbe.oe import (
     decode_oe_wire,
     encode_oe,
 )
-from xynthex.types import Dec128, OrdType, Side, Tif
+from xynthex.types import (
+    EXEC_INST_POST_ONLY,
+    EXEC_INST_REDUCE_ONLY,
+    CancelReason,
+    Dec128,
+    MassCancelOutcome,
+    MassCancelScope,
+    MassCancelSide,
+    OrdType,
+    Side,
+    Tif,
+)
 
 
 def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
@@ -77,17 +94,22 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
 
     cases: list[tuple[SbeOeMessage, int, int]] = [
         (Credentials(account=42, cod=1, secret="tok.sig"), 100, 5),
-        (NewOrder(1001, 1, 0, 10, 0, 10_000, 0), 101, 39),
+        (
+            NewOrder(1001, 1, 0, 10, 0, 10_000, 0, EXEC_INST_POST_ONLY | EXEC_INST_REDUCE_ONLY),
+            101,
+            40,
+        ),
         (CancelOrder(0, 9001, 0), 102, 17),
         (ReplaceOrder(1, 0, 1001, 10_050, 12), 103, 41),
         (ReportReplayRequest(from_seq=1), 104, 8),
         (PlaceTrigger(2001, 1, 1, 10, 1, 1, 9_500, 0, 9_450, 0, True, 2002), 105, 66),
         (CancelTrigger(2001), 106, 8),
+        (MassCancel(int(MassCancelScope.INSTRUMENT), 1, int(MassCancelSide.BUY), True), 107, 7),
         (SessionInfo(5, 42, 1, 6, d001), 110, 30),
         (OrderAccepted(ord_hdr, 1, 5, 10_000), 111, 115),
         (OrderRejected(ord_hdr, 2, 5, 7, 0, "insufficient margin"), 112, 103),
         (Fill(ord_hdr, 777, 0, 10_000, 5, -100), 113, 136),
-        (OrderDone(ord_hdr, 2, 0), 114, 89),
+        (OrderDone(ord_hdr, 2, int(CancelReason.REDUCE_ONLY)), 114, 89),
         (OrderReplaced(ord_hdr, 3, 5, 10_050, 12), 115, 123),
         (ReplaceRejected(ord_hdr, 4, 5, 13, 1), 116, 103),
         (CancelRejected(ord_hdr, 5, 5, 15), 117, 101),
@@ -107,8 +129,26 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
         (TriggerFired(rpt, 5001, 2001, 10), 127, 57),
         (TriggerCancelled(rpt, 9, 5, 5001, 0), 128, 54),
         (TriggerDeferred(rpt, 5001), 129, 41),
+        (
+            MassCancelReport(
+                report=rpt,
+                req_ref=10,
+                req_session=5,
+                scope=int(MassCancelScope.INSTRUMENT),
+                instrument=1,
+                side=int(MassCancelSide.BOTH),
+                triggers=True,
+                outcome=int(MassCancelOutcome.APPLIED),
+                orders=4,
+                triggers_cancelled=2,
+                reason=0,
+            ),
+            130,
+            63,
+        ),
     ]
 
+    assert APP_SCHEMA_VERSION == 4
     for msg, expected_tid, expected_blk in cases:
         raw = encode_oe(msg)
         hdr = decode_sbe_header(raw)
@@ -117,6 +157,19 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
         assert hdr.template_id == expected_tid
         assert hdr.block_length == expected_blk
         assert decode_oe(raw) == msg
+
+
+def test_new_order_v3_backwards_compatible_decode() -> None:
+    v3_frame = (
+        encode_sbe_header(
+            SbeHeader(block_length=39, template_id=101, schema_id=APP_SCHEMA_ID, version=3)
+        )
+        + struct.pack("<QIBQB", 1001, 1, 0, 10, 0)
+        + encode_ticks128(10_000)
+        + struct.pack("<B", 0)
+    )
+    decoded = decode_oe(v3_frame)
+    assert decoded == NewOrder(1001, 1, 0, 10, 0, 10_000, 0, exec_inst=0)
 
 
 async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
@@ -156,10 +209,38 @@ async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
             assert isinstance(order, NewOrder)
             assert order.cl_ord_id == 1001
             assert order.price == 10_000
+            assert order.exec_inst == EXEC_INST_POST_ONLY
 
             rpt = ReportHeader(1, 1, 0, 500, 1, False)
             ord_hdr = OrderReportHeader(rpt, 9001, 1001, 1, 0, 0, 0, 10, 0)
             writer.write(encode_sofh(encode_oe(OrderAccepted(ord_hdr, 1, 1, 10_000))))
+            await writer.drain()
+
+            mc = await read_sofh_msg(reader)
+            assert isinstance(mc, MassCancel)
+            assert mc.scope == int(MassCancelScope.INSTRUMENT)
+            assert mc.instrument == 1
+            assert mc.side == int(MassCancelSide.BUY)
+            assert mc.triggers is True
+            writer.write(
+                encode_sofh(
+                    encode_oe(
+                        MassCancelReport(
+                            report=rpt,
+                            req_ref=2,
+                            req_session=1,
+                            scope=mc.scope,
+                            instrument=mc.instrument,
+                            side=mc.side,
+                            triggers=mc.triggers,
+                            outcome=int(MassCancelOutcome.APPLIED),
+                            orders=1,
+                            triggers_cancelled=0,
+                            reason=0,
+                        )
+                    )
+                )
+            )
             await writer.drain()
 
             term = await read_sofh_msg(reader)
@@ -190,9 +271,21 @@ async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
             ord_type=OrdType.LIMIT,
             price=10_000,
             tif=Tif.GTC,
+            exec_inst=EXEC_INST_POST_ONLY,
         )
         assert seq == 1
         msg = await oe.read_message()
         assert isinstance(msg, OrderAccepted)
         assert msg.order.order_id == 9001
+
+        mc_seq = await oe.mass_cancel(
+            scope=MassCancelScope.INSTRUMENT,
+            instrument=1,
+            side=MassCancelSide.BUY,
+            triggers=True,
+        )
+        assert mc_seq == 2
+        mc_rpt = await oe.read_message()
+        assert isinstance(mc_rpt, MassCancelReport)
+        assert mc_rpt.orders == 1
         await oe.terminate(code=0, reason="done")
