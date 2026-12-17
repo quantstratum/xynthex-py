@@ -60,13 +60,16 @@ def test_reason_codes_cover_0_through_34() -> None:
     assert ReasonCode.REDUCE_ONLY_WOULD_INCREASE.wire_name == "ReduceOnlyWouldIncrease"
     assert int(ReasonCode.UNKNOWN_POSITION) == 34
     assert ReasonCode.UNKNOWN_POSITION.wire_name == "UnknownPosition"
-    assert XYNTHEX_SERVER_VERSION == "1.2.1"
+    assert XYNTHEX_SERVER_VERSION == "1.2.12"
     for code in codes:
         assert code.wire_name[0].isupper()
 
 
 def test_v114_cancel_reason_exec_inst_and_mass_cancel_enums() -> None:
     assert int(CancelReason.REDUCE_ONLY) == 10
+    assert int(CancelReason.EXPIRED) == 11
+    assert int(CancelReason.PRICE_BAND) == 12
+    assert [int(r) for r in CancelReason] == list(range(13))
     assert EXEC_INST_POST_ONLY == 0x01
     assert EXEC_INST_REDUCE_ONLY == 0x02
     assert (EXEC_INST_POST_ONLY | EXEC_INST_REDUCE_ONLY) == 0x03

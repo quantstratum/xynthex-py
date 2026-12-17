@@ -172,6 +172,24 @@ def test_new_order_v3_backwards_compatible_decode() -> None:
     assert decoded == NewOrder(1001, 1, 0, 10, 0, 10_000, 0, exec_inst=0)
 
 
+def test_order_done_v1212_cancel_reasons_round_trip() -> None:
+    rpt = ReportHeader(acct_seq=10, seq=20, index=1, t=123456, session=5, replayed=False)
+    ord_hdr = OrderReportHeader(
+        report=rpt,
+        order_id=9001,
+        cl_ord_id=1001,
+        instrument=1,
+        side=0,
+        cum_qty=0,
+        cum_cash=0,
+        leaves=0,
+        status=3,
+    )
+    for reason in (CancelReason.EXPIRED, CancelReason.PRICE_BAND):
+        msg = OrderDone(ord_hdr, 2, int(reason))
+        assert decode_oe(encode_oe(msg)) == msg
+
+
 async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
     async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
         sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)

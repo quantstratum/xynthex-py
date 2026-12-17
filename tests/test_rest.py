@@ -317,3 +317,179 @@ async def test_rest_client_v121_account_positions_and_fills_adl() -> None:
         ("GET", "/api/v1/fills", "from=5&limit=25&adl=true", "Bearer v121-tok"),
         ("GET", "/api/v1/fills", "adl=false", "Bearer v121-tok"),
     ]
+
+
+async def test_rest_client_v1212_runs_symbol_order_and_fills_run_id() -> None:
+    seen: list[tuple[str, str, str, object, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body: object = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query.decode("ascii"),
+                body,
+                request.headers.get("authorization"),
+            )
+        )
+        if request.url.path == "/api/v1/runs":
+            return httpx.Response(
+                200,
+                json={
+                    "runs": [
+                        {
+                            "runId": "run-2026-01",
+                            "status": "running",
+                            "startWall": "1700000000",
+                            "endWall": None,
+                            "startT": "0",
+                            "endT": None,
+                        }
+                    ],
+                    "next": "1699999999",
+                },
+            )
+        if request.url.path == "/api/v1/fills" and "runId=missing-run" in request.url.query.decode(
+            "ascii"
+        ):
+            return httpx.Response(404, json={"reason": "UnknownRun"})
+        if request.url.path == "/api/v1/account":
+            return httpx.Response(
+                200,
+                json={
+                    "seq": "10",
+                    "t": "1700000000",
+                    "previousRun": {
+                        "runId": "run-prev",
+                        "realised": "12500",
+                        "fees": "-100",
+                        "funding": "50",
+                    },
+                    "settled": [
+                        {
+                            "instrument": 1,
+                            "atRunStart": "XYZ-PERP",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"outcome": "accepted", "reports": []})
+
+    async with RestClient(token="v1212-tok", transport=httpx.MockTransport(handler)) as client:
+        runs_default = await client.runs()
+        assert runs_default["runs"][0]["runId"] == "run-2026-01"
+        assert runs_default["next"] == "1699999999"
+
+        await client.runs(before=1700000000)
+        await client.runs(limit=25)
+        await client.runs(before=1700000000, limit=50)
+
+        with pytest.raises(CodecError):
+            await client.runs(before=-1)
+
+        await client.place_order(
+            cl_ord_id=3001,
+            symbol="XYZ-PERP",
+            side="buy",
+            qty=10,
+            ord_type="limit",
+            price=10_000,
+            tif="gtc",
+        )
+        await client.place_order(
+            cl_ord_id=3002,
+            instrument=1,
+            side="sell",
+            qty=5,
+            ord_type="market",
+        )
+        await client.place_order(
+            cl_ord_id=3003,
+            instrument=1,
+            symbol="XYZ-PERP",
+            side="buy",
+            qty=2,
+            ord_type="limit",
+            price=9_900,
+        )
+
+        with pytest.raises(CodecError):
+            await client.place_order(
+                cl_ord_id=3004,
+                side="buy",
+                qty=1,
+                ord_type="market",
+            )
+
+        await client.fills(run_id="run-2026-01")
+        await client.fills(from_seq=10, limit=20, adl=True, run_id="run-2026-01")
+
+        with pytest.raises(ApiError) as exc_info:
+            await client.fills(run_id="missing-run")
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.reason == "UnknownRun"
+
+        acct = await client.account()
+        assert acct["previousRun"]["runId"] == "run-prev"
+        assert acct["settled"][0]["atRunStart"] == "XYZ-PERP"
+
+    assert seen == [
+        ("GET", "/api/v1/runs", "", None, "Bearer v1212-tok"),
+        ("GET", "/api/v1/runs", "before=1700000000", None, "Bearer v1212-tok"),
+        ("GET", "/api/v1/runs", "limit=25", None, "Bearer v1212-tok"),
+        ("GET", "/api/v1/runs", "before=1700000000&limit=50", None, "Bearer v1212-tok"),
+        (
+            "POST",
+            "/api/v1/orders",
+            "",
+            {
+                "clOrdId": "3001",
+                "side": "buy",
+                "qty": "10",
+                "ordType": "limit",
+                "symbol": "XYZ-PERP",
+                "price": "10000",
+                "tif": "gtc",
+            },
+            "Bearer v1212-tok",
+        ),
+        (
+            "POST",
+            "/api/v1/orders",
+            "",
+            {
+                "clOrdId": "3002",
+                "side": "sell",
+                "qty": "5",
+                "ordType": "market",
+                "instrument": 1,
+            },
+            "Bearer v1212-tok",
+        ),
+        (
+            "POST",
+            "/api/v1/orders",
+            "",
+            {
+                "clOrdId": "3003",
+                "side": "buy",
+                "qty": "2",
+                "ordType": "limit",
+                "instrument": 1,
+                "symbol": "XYZ-PERP",
+                "price": "9900",
+            },
+            "Bearer v1212-tok",
+        ),
+        ("GET", "/api/v1/fills", "runId=run-2026-01", None, "Bearer v1212-tok"),
+        (
+            "GET",
+            "/api/v1/fills",
+            "from=10&limit=20&adl=true&runId=run-2026-01",
+            None,
+            "Bearer v1212-tok",
+        ),
+        ("GET", "/api/v1/fills", "runId=missing-run", None, "Bearer v1212-tok"),
+        ("GET", "/api/v1/account", "", None, "Bearer v1212-tok"),
+    ]

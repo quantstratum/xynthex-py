@@ -190,6 +190,20 @@ class RestClient:
         """``GET /api/v1/run``."""
         return await self._get("/api/v1/run")
 
+    async def runs(
+        self,
+        *,
+        before: int | None = None,
+        limit: int | None = None,
+    ) -> JsonDict:
+        """``GET /api/v1/runs``."""
+        params: dict[str, str] = {}
+        if before is not None:
+            params["before"] = _u64_str(before, "before")
+        if limit is not None:
+            params["limit"] = str(limit)
+        return await self._get("/api/v1/runs", params=params or None)
+
     async def instruments(self, *, status: Literal["active", "all"] | None = None) -> JsonDict:
         """``GET /api/v1/instruments``."""
         params: dict[str, str] | None = {"status": status} if status is not None else None
@@ -314,7 +328,8 @@ class RestClient:
         self,
         *,
         cl_ord_id: int,
-        instrument: int,
+        instrument: int | None = None,
+        symbol: str | None = None,
         side: RestSide,
         qty: int,
         ord_type: RestOrdType,
@@ -324,13 +339,18 @@ class RestClient:
         reduce_only: bool = False,
     ) -> JsonDict:
         """``POST /api/v1/orders`` (accepts HTTP 200 and 202)."""
+        if instrument is None and symbol is None:
+            raise CodecError("place_order requires either instrument or symbol")
         body: JsonDict = {
             "clOrdId": _u64_str(cl_ord_id, "clOrdId"),
-            "instrument": instrument,
             "side": side,
             "qty": _u64_str(qty, "qty"),
             "ordType": ord_type,
         }
+        if instrument is not None:
+            body["instrument"] = instrument
+        if symbol is not None:
+            body["symbol"] = symbol
         if price is not None:
             body["price"] = _u128_str(price, "price")
         if tif is not None:
@@ -454,6 +474,7 @@ class RestClient:
         limit: int | None = None,
         *,
         adl: bool | None = None,
+        run_id: str | None = None,
     ) -> JsonDict:
         """``GET /api/v1/fills``."""
         params: dict[str, str] = {}
@@ -463,6 +484,8 @@ class RestClient:
             params["limit"] = str(limit)
         if adl is not None:
             params["adl"] = "true" if adl else "false"
+        if run_id is not None:
+            params["runId"] = run_id
         return await self._get("/api/v1/fills", params=params or None)
 
     async def session(self) -> JsonDict:

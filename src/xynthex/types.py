@@ -300,6 +300,8 @@ class CancelReason(IntEnum):
     REPLACE_REJECTED = 8
     SESSION_CLOSE = 9
     REDUCE_ONLY = 10
+    EXPIRED = 11
+    PRICE_BAND = 12
 
 
 class MassCancelScope(IntEnum):
