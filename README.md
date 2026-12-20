@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.12-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.12)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.20-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.20)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,6 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.4.x` | `1.2.12` | `1.2.12` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.3.x` | `1.2.1` | `1.2.1` (23 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.2.x` | `1.1.4` | `1.1.4` (20 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -31,7 +32,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 - **All Five Async TLS Gateways in One Package**:
   - **REST API** (`RestClient`): Market data, run history (`run`, `runs(before=..., limit=...)`), instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, account summary (`account`, including `AccountAnswer.previousRun` and `SettledRow.atRunStart`), paginated & filtered positions with optional Greeks (`positions`, `position`), full order entry (`place_order(instrument=..., symbol=...)`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills(from_seq=..., limit=..., adl=..., run_id=...)`), session management (`session`, `close_session`), and public `/auth/config` discovery.
-  - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates, order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
+  - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates, session takeover (`open_session(..., takeover=True)` / `sessionClosed` `"takenOver"`), order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
   - **FIX 4.4 Order Entry** (`FixClient`): Full tag-value codec and async TLS client with dynamic `SenderCompID` (`ACC<account_id>`), `HeartBtInt (108)` validation, cancel-on-disconnect (`20001`), order entry/cancel/replace with `ExecInst (18)` (`"6"`, `"E"`, `"6 E"`) and `OcoGroup (20021)`, mass cancel (`OrderMassCancelRequest (q)` and `OrderMassCancelReport (r)`), security list, and account report replay (`U1`/`U2`).
   - **SBE Order Entry / FIXP** (`SbeOeClient`): Low-latency binary order management over TLS using 6-byte big-endian SOFH (`0xEB50`), FIXP session layer (Schema `2748` v0, Templates `1..18`), and SBE-OE application messages (Schema `22617` v4, Templates `100..130`, including `NewOrder.exec_inst`, `MassCancel (107)`, and `MassCancelReport (130)`).
   - **SBE Market Data** (`SbeMdClient`): Low-latency binary market-data feed over TLS using 4-byte little-endian length-prefixed framing and SBE-MD messages (Schema `22617` v4, Templates `1..24`).

@@ -60,7 +60,7 @@ def test_reason_codes_cover_0_through_34() -> None:
     assert ReasonCode.REDUCE_ONLY_WOULD_INCREASE.wire_name == "ReduceOnlyWouldIncrease"
     assert int(ReasonCode.UNKNOWN_POSITION) == 34
     assert ReasonCode.UNKNOWN_POSITION.wire_name == "UnknownPosition"
-    assert XYNTHEX_SERVER_VERSION == "1.2.12"
+    assert XYNTHEX_SERVER_VERSION == "1.2.20"
     for code in codes:
         assert code.wire_name[0].isupper()
 

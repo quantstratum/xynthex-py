@@ -83,9 +83,17 @@ def build_unsubscribe(
     return frame
 
 
-def build_open_session(*, req_id: int, cod: WsCodMode = "accountDefault") -> WsFrame:
+def build_open_session(
+    *,
+    req_id: int,
+    cod: WsCodMode = "accountDefault",
+    takeover: bool = False,
+) -> WsFrame:
     """Build an ``openSession`` client frame."""
-    return {"type": "openSession", "id": req_id, "cod": cod}
+    frame: WsFrame = {"type": "openSession", "id": req_id, "cod": cod}
+    if takeover:
+        frame["takeover"] = True
+    return frame
 
 
 def build_close_session() -> WsFrame:
@@ -345,9 +353,10 @@ class WsClient:
         *,
         req_id: int,
         cod: WsCodMode = "accountDefault",
+        takeover: bool = False,
     ) -> None:
         """Send an ``openSession`` frame."""
-        await self.send_frame(build_open_session(req_id=req_id, cod=cod))
+        await self.send_frame(build_open_session(req_id=req_id, cod=cod, takeover=takeover))
 
     async def close_session(self) -> None:
         """Send a ``closeSession`` frame."""

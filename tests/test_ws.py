@@ -241,3 +241,25 @@ def test_ws_v114_post_only_reduce_only_and_mass_cancel() -> None:
     )
     assert rejected["type"] == "massCancelRejected"
     assert rejected["reason"] == "UnknownInstrument"
+
+
+def test_ws_v1220_session_takeover() -> None:
+    plain = build_open_session(req_id=30, cod="accountDefault", takeover=False)
+    assert plain == {"type": "openSession", "id": 30, "cod": "accountDefault"}
+    assert "takeover" not in plain
+
+    taken = build_open_session(req_id=31, cod="on", takeover=True)
+    assert taken == {"type": "openSession", "id": 31, "cod": "on", "takeover": True}
+
+    closed = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "sessionClosed",
+                "session": 7,
+                "closeReason": "takenOver",
+            }
+        )
+    )
+    assert closed["type"] == "sessionClosed"
+    assert closed["session"] == 7
+    assert closed["closeReason"] == "takenOver"
