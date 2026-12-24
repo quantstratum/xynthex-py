@@ -263,3 +263,63 @@ def test_ws_v1220_session_takeover() -> None:
     assert closed["type"] == "sessionClosed"
     assert closed["session"] == 7
     assert closed["closeReason"] == "takenOver"
+
+
+def test_ws_v1237_collateral_and_account_snapshot_closed() -> None:
+    collateral = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "collateral",
+                "seq": "42",
+                "t": "1700000000",
+                "cash": "1000000",
+                "xyz": "0",
+                "equity": "1005000",
+                "collateral": "1005000",
+                "im": "0",
+                "mm": "0",
+                "closed": {
+                    "realised": "12500",
+                    "fees": "-150",
+                    "funding": "75",
+                },
+            }
+        )
+    )
+    assert collateral["type"] == "collateral"
+    assert collateral["closed"] == {
+        "realised": "12500",
+        "fees": "-150",
+        "funding": "75",
+    }
+
+    snapshot = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "accountSnapshot",
+                "seq": "42",
+                "t": "1700000000",
+                "collateral": {
+                    "seq": "42",
+                    "t": "1700000000",
+                    "cash": "1000000",
+                    "xyz": "0",
+                    "equity": "1005000",
+                    "collateral": "1005000",
+                    "im": "0",
+                    "mm": "0",
+                    "closed": {
+                        "realised": "12500",
+                        "fees": "-150",
+                        "funding": "75",
+                    },
+                },
+            }
+        )
+    )
+    assert snapshot["type"] == "accountSnapshot"
+    assert snapshot["collateral"]["closed"] == {
+        "realised": "12500",
+        "fees": "-150",
+        "funding": "75",
+    }

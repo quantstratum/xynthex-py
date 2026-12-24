@@ -77,7 +77,7 @@ from xynthex.types import (
 )
 from xynthex.ws import WsClient
 
-XYNTHEX_SERVER_VERSION: str = "1.2.20"
+XYNTHEX_SERVER_VERSION: str = "1.2.37"
 
 __all__ = [
     "DEFAULT_FIX_HOST",

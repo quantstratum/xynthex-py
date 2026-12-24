@@ -493,3 +493,40 @@ async def test_rest_client_v1212_runs_symbol_order_and_fills_run_id() -> None:
         ("GET", "/api/v1/fills", "runId=missing-run", None, "Bearer v1212-tok"),
         ("GET", "/api/v1/account", "", None, "Bearer v1212-tok"),
     ]
+
+
+async def test_rest_client_v1237_account_collateral_closed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/account"
+        return httpx.Response(
+            200,
+            json={
+                "seq": "42",
+                "t": "1700000000",
+                "collateral": {
+                    "seq": "42",
+                    "t": "1700000000",
+                    "cash": "1000000",
+                    "xyz": "0",
+                    "equity": "1005000",
+                    "collateral": "1005000",
+                    "im": "0",
+                    "mm": "0",
+                    "closed": {
+                        "realised": "12500",
+                        "fees": "-150",
+                        "funding": "75",
+                    },
+                },
+            },
+        )
+
+    async with RestClient(token="v1237-tok", transport=httpx.MockTransport(handler)) as client:
+        acct = await client.account()
+        closed = acct["collateral"]["closed"]
+        assert closed == {
+            "realised": "12500",
+            "fees": "-150",
+            "funding": "75",
+        }

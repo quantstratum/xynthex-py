@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xynthex"
-version = "0.5.0"
+version = "0.6.0"
 description = "Wire-accurate async Python client library for Xynthex (REST, WebSocket, FIX 4.4, SBE-OE/FIXP, SBE-MD)."
 readme = "README.md"
 license = { text = "MIT" }
