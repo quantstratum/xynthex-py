@@ -16,17 +16,19 @@ Important venue rules documented here and enforced across both REST and WebSocke
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from xynthex.errors import ApiError, CodecError, ProtocolError
 from xynthex.types import InstrumentKind
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from xynthex.rest import (
         JsonDict,
@@ -42,6 +44,12 @@ if TYPE_CHECKING:
 _OVERSIZE_DETAIL: str = (
     "position exceeds max order size; close from ticket or enable split_oversize"
 )
+
+_INGRESS_FULL_STATUS_CODE: int = 503
+_INGRESS_FULL_REASON_PREFIX: str = "IngressFull"
+DEFAULT_READ_RETRY_TIMEOUT: float = 5.0
+DEFAULT_READ_RETRY_INITIAL_DELAY: float = 0.2
+DEFAULT_READ_RETRY_MAX_DELAY: float = 1.0
 
 _WS_ORDER_REPLY_TYPES: frozenset[str] = frozenset({"orderAccepted", "orderRejected", "edgeReject"})
 _WS_MASS_CANCEL_REPLY_TYPES: frozenset[str] = frozenset(
@@ -566,11 +574,51 @@ class RestTrading:
     - :meth:`place_triggers_again` is strictly opt-in and never runs automatically.
     """
 
-    def __init__(self, rest: RestClient, *, start_cl_ord_id: int = 1) -> None:
+    def __init__(
+        self,
+        rest: RestClient,
+        *,
+        start_cl_ord_id: int = 1,
+        read_retry_timeout: float = DEFAULT_READ_RETRY_TIMEOUT,
+        read_retry_initial_delay: float = DEFAULT_READ_RETRY_INITIAL_DELAY,
+        read_retry_max_delay: float = DEFAULT_READ_RETRY_MAX_DELAY,
+    ) -> None:
         if start_cl_ord_id < 1:
             raise CodecError(f"start_cl_ord_id must be positive, got {start_cl_ord_id}")
+        if read_retry_timeout < 0:
+            raise CodecError(f"read_retry_timeout must be non-negative, got {read_retry_timeout}")
+        if read_retry_initial_delay <= 0:
+            raise CodecError(
+                f"read_retry_initial_delay must be positive, got {read_retry_initial_delay}"
+            )
+        if read_retry_max_delay <= 0:
+            raise CodecError(f"read_retry_max_delay must be positive, got {read_retry_max_delay}")
         self._rest = rest
         self._next_cl_ord_id = start_cl_ord_id
+        self._read_retry_timeout = read_retry_timeout
+        self._read_retry_initial_delay = read_retry_initial_delay
+        self._read_retry_max_delay = read_retry_max_delay
+
+    @staticmethod
+    def _is_retryable_ingress_full(exc: ApiError) -> bool:
+        return exc.status_code == _INGRESS_FULL_STATUS_CODE and exc.reason.startswith(
+            _INGRESS_FULL_REASON_PREFIX
+        )
+
+    async def _retry_read[T](self, call: Callable[[], Awaitable[T]]) -> T:
+        deadline = time.monotonic() + self._read_retry_timeout
+        delay = min(self._read_retry_initial_delay, self._read_retry_max_delay)
+        while True:
+            try:
+                return await call()
+            except ApiError as exc:
+                if not self._is_retryable_ingress_full(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(delay, remaining))
+                delay = min(delay * 2, self._read_retry_max_delay)
 
     @property
     def rest(self) -> RestClient:
@@ -588,7 +636,9 @@ class RestTrading:
         cursor: str | None = None
         seen_cursors: set[str] = set()
         while True:
-            resp = await self._rest.positions(instrument=instrument, cursor=cursor)
+            resp = await self._retry_read(
+                partial(self._rest.positions, instrument=instrument, cursor=cursor)
+            )
             page = resp.get("positions", [])
             if isinstance(page, list):
                 rows.extend(item for item in page if isinstance(item, dict))
@@ -663,7 +713,7 @@ class RestTrading:
             meta_input = instrument_meta
         else:
             try:
-                inst_resp = await self._rest.instrument(instrument)
+                inst_resp = await self._retry_read(partial(self._rest.instrument, instrument))
             except ApiError as exc:
                 if exc.status_code == 404:
                     meta_input = None
@@ -708,7 +758,7 @@ class RestTrading:
         if instruments is not None:
             inst_source = instruments
         else:
-            inst_resp = await self._rest.instruments()
+            inst_resp = await self._retry_read(self._rest.instruments)
             raw_insts = inst_resp.get("instruments", [])
             inst_source = (
                 [i for i in raw_insts if isinstance(i, dict)] if isinstance(raw_insts, list) else []
@@ -735,8 +785,8 @@ class RestTrading:
         ``DELETE /api/v1/orders`` mass cancel. Orders belonging to other sessions are
         cancelled individually via ``DELETE /api/v1/orders/{orderId}``.
         """
-        orders_resp = await self._rest.orders()
-        session_resp = await self._rest.session()
+        orders_resp = await self._retry_read(self._rest.orders)
+        session_resp = await self._retry_read(self._rest.session)
         raw_session = session_resp.get("session")
         my_session: int | None = (
             _parse_int(raw_session, "session") if raw_session is not None else None

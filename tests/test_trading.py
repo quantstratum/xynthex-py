@@ -11,6 +11,7 @@ import pytest
 import websockets
 
 from xynthex import (
+    ApiError,
     CloseOrderTicket,
     CloseSkipReason,
     CodecError,
@@ -674,6 +675,166 @@ async def test_rest_place_triggers_again_mixed_groups_and_rollback() -> None:
 
     assert results[5].placed_cl_ord_ids == (905,)
     assert results[5].reason is None
+
+
+async def test_rest_trading_retries_503_ingress_full_on_reads() -> None:
+    attempts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = f"{request.method} {request.url.path}"
+        attempts[key] = attempts.get(key, 0) + 1
+        if request.method == "GET" and request.url.path == "/api/v1/positions":
+            if attempts[key] in (1, 2, 4):
+                return httpx.Response(503, json={"reason": "IngressFull:hub"})
+            return httpx.Response(
+                200,
+                json={
+                    "seq": "1",
+                    "t": "100",
+                    "positions": [{"positionId": "1", "instrument": 1, "lots": "10"}],
+                    "next": None,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/instruments/1":
+            if attempts[key] == 1:
+                return httpx.Response(503, json={"reason": "IngressFull:hub"})
+            return httpx.Response(
+                200,
+                json={
+                    "instrument": {
+                        "instrument": 1,
+                        "symbol": "XYZ-PERP",
+                        "kind": "Perpetual",
+                        "minQty": "1",
+                        "maxQty": "100",
+                    }
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/instruments":
+            if attempts[key] == 1:
+                return httpx.Response(503, json={"reason": "IngressFull:hub"})
+            return httpx.Response(
+                200,
+                json={
+                    "instruments": [
+                        {
+                            "instrument": 1,
+                            "symbol": "XYZ-PERP",
+                            "kind": "Perpetual",
+                            "minQty": "1",
+                            "maxQty": "100",
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path == "/api/v1/orders":
+            body: dict[str, Any] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={"outcome": "accepted", "clOrdId": body["clOrdId"], "reports": []},
+            )
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as rest:
+        trading = RestTrading(
+            rest,
+            start_cl_ord_id=100,
+            read_retry_timeout=1.0,
+            read_retry_initial_delay=0.01,
+            read_retry_max_delay=0.02,
+        )
+
+        close_one = await trading.close_position(1)
+        assert close_one.skipped is None
+        assert close_one.failures == ()
+        assert len(close_one.sent) == 1
+        assert close_one.sent[0].ticket == CloseOrderTicket(
+            instrument=1, side="sell", qty=10, reduce_only=True
+        )
+
+        close_all = await trading.close_all_positions()
+        assert close_all.skipped == ()
+        assert close_all.failures == ()
+        assert len(close_all.sent) == 1
+
+    assert attempts["GET /api/v1/positions"] == 5
+    assert attempts["GET /api/v1/instruments/1"] == 2
+    assert attempts["GET /api/v1/instruments"] == 2
+    assert attempts["POST /api/v1/orders"] == 2
+
+
+async def test_rest_trading_exhausted_503_ingress_full_preserves_status_and_reason() -> None:
+    position_requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal position_requests
+        if request.method == "GET" and request.url.path == "/api/v1/positions":
+            position_requests += 1
+            return httpx.Response(503, json={"reason": "IngressFull:hub"})
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as rest:
+        trading = RestTrading(
+            rest,
+            read_retry_timeout=0.05,
+            read_retry_initial_delay=0.01,
+            read_retry_max_delay=0.02,
+        )
+        with pytest.raises(ApiError) as exc_info:
+            await trading.close_all_positions()
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.reason == "IngressFull:hub"
+    assert position_requests >= 2
+
+
+async def test_rest_trading_never_retries_503_on_order_write() -> None:
+    order_requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal order_requests
+        if request.method == "GET" and request.url.path == "/api/v1/positions":
+            return httpx.Response(
+                200,
+                json={
+                    "seq": "1",
+                    "t": "100",
+                    "positions": [{"positionId": "1", "instrument": 1, "lots": "10"}],
+                    "next": None,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/instruments/1":
+            return httpx.Response(
+                200,
+                json={
+                    "instrument": {
+                        "instrument": 1,
+                        "symbol": "XYZ-PERP",
+                        "kind": "Perpetual",
+                        "minQty": "1",
+                        "maxQty": "100",
+                    }
+                },
+            )
+        if request.method == "POST" and request.url.path == "/api/v1/orders":
+            order_requests += 1
+            return httpx.Response(503, json={"reason": "IngressFull:hub"})
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as rest:
+        trading = RestTrading(
+            rest,
+            read_retry_timeout=1.0,
+            read_retry_initial_delay=0.01,
+            read_retry_max_delay=0.02,
+        )
+        res = await trading.close_position(1)
+
+    assert order_requests == 1
+    assert res.sent == ()
+    assert res.skipped is None
+    assert len(res.failures) == 1
+    assert res.failures[0].reason == "IngressFull:hub"
 
 
 # ---------------------------------------------------------------------------
