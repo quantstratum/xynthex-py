@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, NoReturn, Self
 
 from xynthex._stream import close_writer, write_and_drain
-from xynthex.errors import CodecError, ProtocolError, SessionError
+from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
 from xynthex.types import DEFAULT_FIX_HOST, DEFAULT_FIX_PORT, U64_MAX
 
 if TYPE_CHECKING:
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 SOH: bytes = b"\x01"
 FIX_BEGIN_STRING: str = "FIX.4.4"
 FIX_TARGET_COMP_ID: str = "XYNTHEX"
+_LIVENESS_MULTIPLIER: int = 3
+_DEFAULT_FIX_HEARTBEAT_S: float = 30.0
 
 
 def format_utc_timestamp(dt: datetime | None = None) -> str:
@@ -469,7 +472,10 @@ class FixClient:
         target_comp_id: str = FIX_TARGET_COMP_ID,
         ssl_context: ssl.SSLContext | bool | None = None,
         connect_timeout: float = 10.0,
+        liveness_timeout_s: float | None = None,
     ) -> None:
+        if liveness_timeout_s is not None and liveness_timeout_s <= 0:
+            raise ValueError("liveness_timeout_s must be positive")
         self._account_id = account_id
         self._token = token
         self._host = host
@@ -480,6 +486,14 @@ class FixClient:
             ssl.create_default_context() if ssl_context is None else ssl_context
         )
         self._connect_timeout = connect_timeout
+        self._liveness_timeout_override: float | None = liveness_timeout_s
+        self._liveness_timeout_s: float = (
+            _LIVENESS_MULTIPLIER * _DEFAULT_FIX_HEARTBEAT_S
+            if liveness_timeout_s is None
+            else liveness_timeout_s
+        )
+        self._last_rx_monotonic: float | None = None
+        self._terminal_error: HeartbeatTimeoutError | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._seq_num: int = 1
@@ -494,6 +508,11 @@ class FixClient:
         """Return the next outbound ``MsgSeqNum (34)``."""
         return self._seq_num
 
+    @property
+    def liveness_timeout_s(self) -> float:
+        """Return the active silent-network-cut liveness timeout in seconds."""
+        return self._liveness_timeout_s
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -502,18 +521,34 @@ class FixClient:
 
     async def connect(self) -> None:
         """Open the underlying TLS TCP connection."""
+        self._terminal_error = None
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
             timeout=self._connect_timeout,
         )
+        self._last_rx_monotonic = time.monotonic()
 
     async def close(self) -> None:
         """Close the underlying TLS TCP connection."""
         writer = self._writer
         self._reader = None
         self._writer = None
+        self._last_rx_monotonic = None
         if writer is not None:
             await close_writer(writer)
+
+    def _remaining_liveness_timeout(self) -> float:
+        if self._last_rx_monotonic is None:
+            return self._liveness_timeout_s
+        return max(0.0, (self._last_rx_monotonic + self._liveness_timeout_s) - time.monotonic())
+
+    async def _fail_heartbeat_timeout(self) -> NoReturn:
+        err = HeartbeatTimeoutError(
+            f"fix liveness timeout: no data received for {self._liveness_timeout_s:.3g}s"
+        )
+        self._terminal_error = err
+        await self.close()
+        raise err
 
     async def send_fields(
         self,
@@ -521,6 +556,8 @@ class FixClient:
         body_fields: Sequence[tuple[int, str]] = (),
     ) -> int:
         """Encode and send a FIX 4.4 message, returning its ``MsgSeqNum (34)``."""
+        if self._terminal_error is not None:
+            raise self._terminal_error
         if self._writer is None:
             raise SessionError("fix client is not connected")
         seq = self._seq_num
@@ -557,8 +594,24 @@ class FixClient:
         if cancel_on_disconnect is not None:
             fields.append((20001, "Y" if cancel_on_disconnect else "N"))
         await self.send_fields("A", fields)
-        reply = await asyncio.wait_for(self.read_parsed_message(), timeout=self._connect_timeout)
+        reply = parse_fix_message(
+            await asyncio.wait_for(
+                self._read_message(enforce_liveness=False),
+                timeout=self._connect_timeout,
+            )
+        )
         if isinstance(reply, FixLogonAck):
+            hb_s = float(
+                reply.heartbeat_int
+                if reply.heartbeat_int is not None and reply.heartbeat_int > 0
+                else heartbeat_int
+            )
+            self._liveness_timeout_s = (
+                self._liveness_timeout_override
+                if self._liveness_timeout_override is not None
+                else _LIVENESS_MULTIPLIER * hb_s
+            )
+            self._last_rx_monotonic = time.monotonic()
             return reply
         if isinstance(reply, FixLogout):
             await self.close()
@@ -764,12 +817,25 @@ class FixClient:
             [(20003, req_id), (20004, str(from_account_seq))],
         )
 
-    async def read_message(self) -> FixMessage:
-        """Read and decode the next raw FIX 4.4 message."""
+    async def _read_message(self, *, enforce_liveness: bool) -> FixMessage:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         if self._reader is None:
             raise SessionError("fix client is not connected")
-        raw = await read_fix_frame(self._reader)
+        if enforce_liveness:
+            remaining = self._remaining_liveness_timeout()
+            try:
+                raw = await asyncio.wait_for(read_fix_frame(self._reader), timeout=remaining)
+            except TimeoutError:
+                await self._fail_heartbeat_timeout()
+        else:
+            raw = await read_fix_frame(self._reader)
+        self._last_rx_monotonic = time.monotonic()
         return decode_fix_message(raw)
+
+    async def read_message(self) -> FixMessage:
+        """Read and decode the next raw FIX 4.4 message."""
+        return await self._read_message(enforce_liveness=True)
 
     async def read_parsed_message(self) -> ParsedFixMessage:
         """Read and parse the next FIX 4.4 message into a typed dataclass."""
@@ -779,8 +845,12 @@ class FixClient:
         return self._iter_messages()
 
     async def _iter_messages(self) -> AsyncIterator[ParsedFixMessage]:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         while self._reader is not None:
             try:
                 yield await self.read_parsed_message()
+            except HeartbeatTimeoutError:
+                raise
             except SessionError:
                 break

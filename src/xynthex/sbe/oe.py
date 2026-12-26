@@ -9,10 +9,10 @@ import struct
 import time
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, NoReturn, Self
 
 from xynthex._stream import close_writer, drain_writer, write_frame
-from xynthex.errors import CodecError, ProtocolError, SessionError
+from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     SBE_HEADER_LEN,
     SOFH_HEADER_LEN,
@@ -99,6 +99,8 @@ TEMPLATE_MASS_CANCEL_REPORT: int = 130
 
 _S_RPT_HDR = struct.Struct("<QQIQIB")  # 33 bytes
 _S_ORD_PART = struct.Struct("<QQIBQ")  # 29 bytes (offsets 33..61)
+_LIVENESS_MULTIPLIER: int = 3
+_DEFAULT_OE_KEEPALIVE_S: float = 5.0
 
 _NEGOTIATION_REJECT_CODES: dict[int, str] = {
     0: "Credentials",
@@ -1100,7 +1102,10 @@ class SbeOeClient:
         session_id: bytes | None = None,
         ssl_context: ssl.SSLContext | bool | None = None,
         connect_timeout: float = 10.0,
+        liveness_timeout_s: float | None = None,
     ) -> None:
+        if liveness_timeout_s is not None and liveness_timeout_s <= 0:
+            raise ValueError("liveness_timeout_s must be positive")
         self._account_id = account_id
         self._token = token
         self._host = host
@@ -1113,6 +1118,15 @@ class SbeOeClient:
             ssl.create_default_context() if ssl_context is None else ssl_context
         )
         self._connect_timeout = connect_timeout
+        self._liveness_timeout_override: float | None = liveness_timeout_s
+        fallback_s = (
+            keepalive_interval_ms / 1000.0 if keepalive_interval_ms > 0 else _DEFAULT_OE_KEEPALIVE_S
+        )
+        self._liveness_timeout_s: float = (
+            _LIVENESS_MULTIPLIER * fallback_s if liveness_timeout_s is None else liveness_timeout_s
+        )
+        self._last_rx_monotonic: float | None = None
+        self._terminal_error: HeartbeatTimeoutError | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._rx_buf: bytearray = bytearray()
@@ -1128,6 +1142,11 @@ class SbeOeClient:
         """Return the next outbound FIXP sequence number."""
         return self._next_seq_no
 
+    @property
+    def liveness_timeout_s(self) -> float:
+        """Return the active silent-network-cut liveness timeout in seconds."""
+        return self._liveness_timeout_s
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -1136,6 +1155,7 @@ class SbeOeClient:
 
     async def connect(self) -> EstablishmentAck:
         """Open TLS connection and perform FIXP Negotiate + Establish handshake."""
+        self._terminal_error = None
         self._rx_buf.clear()
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
@@ -1155,7 +1175,10 @@ class SbeOeClient:
                 )
             )
         )
-        neg_reply = await asyncio.wait_for(self.read_message(), timeout=self._connect_timeout)
+        neg_reply = await asyncio.wait_for(
+            self._read_message(enforce_liveness=False),
+            timeout=self._connect_timeout,
+        )
         if isinstance(neg_reply, NegotiationReject):
             await self.close()
             raise SessionError(
@@ -1183,7 +1206,10 @@ class SbeOeClient:
                 )
             )
         )
-        est_reply = await asyncio.wait_for(self.read_message(), timeout=self._connect_timeout)
+        est_reply = await asyncio.wait_for(
+            self._read_message(enforce_liveness=False),
+            timeout=self._connect_timeout,
+        )
         if isinstance(est_reply, EstablishmentReject):
             await self.close()
             raise SessionError(
@@ -1201,10 +1227,24 @@ class SbeOeClient:
             raise ProtocolError(
                 f"unexpected fixp establishment response: {type(est_reply).__name__}"
             )
+        if est_reply.keepalive_interval > 0:
+            keepalive_s = est_reply.keepalive_interval / 1000.0
+        elif self._keepalive_interval_ms > 0:
+            keepalive_s = self._keepalive_interval_ms / 1000.0
+        else:
+            keepalive_s = _DEFAULT_OE_KEEPALIVE_S
+        self._liveness_timeout_s = (
+            self._liveness_timeout_override
+            if self._liveness_timeout_override is not None
+            else _LIVENESS_MULTIPLIER * keepalive_s
+        )
+        self._last_rx_monotonic = time.monotonic()
         return est_reply
 
     async def terminate(self, *, code: int = 0, reason: str = "") -> None:
         """Send FIXP ``Terminate (14)`` and close the connection."""
+        if self._terminal_error is not None:
+            raise self._terminal_error
         if self._writer is not None:
             await self._send_raw(
                 encode_fixp(Terminate(session_id=self._session_id, code=code, reason=reason))
@@ -1216,15 +1256,31 @@ class SbeOeClient:
         writer = self._writer
         self._reader = None
         self._writer = None
+        self._last_rx_monotonic = None
         self._rx_buf.clear()
         if writer is not None:
             await close_writer(writer)
+
+    def _remaining_liveness_timeout(self) -> float:
+        if self._last_rx_monotonic is None:
+            return self._liveness_timeout_s
+        return max(0.0, (self._last_rx_monotonic + self._liveness_timeout_s) - time.monotonic())
+
+    async def _fail_heartbeat_timeout(self) -> NoReturn:
+        err = HeartbeatTimeoutError(
+            f"sbe-oe liveness timeout: no data received for {self._liveness_timeout_s:.3g}s"
+        )
+        self._terminal_error = err
+        await self.close()
+        raise err
 
     async def _send_raw(self, payload: bytes) -> None:
         writer = self._write_raw(payload)
         await drain_writer(writer, protocol="sbe-oe")
 
     def _write_raw(self, payload: bytes) -> asyncio.StreamWriter:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         if self._writer is None:
             raise SessionError("sbe-oe client is not connected")
         write_frame(self._writer, encode_sofh(payload), protocol="sbe-oe")
@@ -1376,33 +1432,53 @@ class SbeOeClient:
             )
         )
 
-    async def _fill_rx_buf(self, needed: int) -> None:
+    async def _fill_rx_buf(self, needed: int, *, enforce_liveness: bool) -> None:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         if self._reader is None:
             raise SessionError("sbe-oe client is not connected")
         while len(self._rx_buf) < needed:
             try:
-                chunk = await self._reader.read(needed - len(self._rx_buf))
+                if enforce_liveness:
+                    remaining = self._remaining_liveness_timeout()
+                    try:
+                        chunk = await asyncio.wait_for(
+                            self._reader.read(needed - len(self._rx_buf)),
+                            timeout=remaining,
+                        )
+                    except TimeoutError:
+                        await self._fail_heartbeat_timeout()
+                else:
+                    chunk = await self._reader.read(needed - len(self._rx_buf))
             except OSError as exc:
                 raise SessionError(f"sbe-oe connection closed: {exc}") from exc
             if not chunk:
                 raise SessionError("sbe-oe connection closed by peer")
+            self._last_rx_monotonic = time.monotonic()
             self._rx_buf.extend(chunk)
 
-    async def read_message(self) -> SbeOeWireMessage:
-        """Read and decode the next SOFH-framed FIXP or SBE-OE message."""
-        await self._fill_rx_buf(SOFH_HEADER_LEN)
+    async def _read_message(self, *, enforce_liveness: bool) -> SbeOeWireMessage:
+        await self._fill_rx_buf(SOFH_HEADER_LEN, enforce_liveness=enforce_liveness)
         total_len, _ = decode_sofh_header(bytes(self._rx_buf[:SOFH_HEADER_LEN]))
-        await self._fill_rx_buf(total_len)
+        await self._fill_rx_buf(total_len, enforce_liveness=enforce_liveness)
         payload = bytes(self._rx_buf[SOFH_HEADER_LEN:total_len])
         del self._rx_buf[:total_len]
         return decode_oe_wire(payload)
+
+    async def read_message(self) -> SbeOeWireMessage:
+        """Read and decode the next SOFH-framed FIXP or SBE-OE message."""
+        return await self._read_message(enforce_liveness=True)
 
     def __aiter__(self) -> AsyncIterator[SbeOeWireMessage]:
         return self._iter_messages()
 
     async def _iter_messages(self) -> AsyncIterator[SbeOeWireMessage]:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         while self._reader is not None:
             try:
                 yield await self.read_message()
+            except HeartbeatTimeoutError:
+                raise
             except SessionError:
                 break

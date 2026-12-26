@@ -77,5 +77,9 @@ class SessionError(XynthexError):
         super().__init__(message)
 
 
+class HeartbeatTimeoutError(SessionError):
+    """Raised when no data is received from the peer within the liveness timeout."""
+
+
 class CodecError(XynthexError):
     """Binary or text wire encoding/decoding error."""

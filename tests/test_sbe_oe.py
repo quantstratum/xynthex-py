@@ -6,10 +6,12 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+import time
 from decimal import Decimal
 
 import pytest
 
+from xynthex import HeartbeatTimeoutError
 from xynthex.errors import SessionError, XynthexError
 from xynthex.sbe.codec import (
     SOFH_HEADER_LEN,
@@ -555,3 +557,138 @@ async def test_sbe_oe_handshake_reject_errors_name_step_and_code(
     assert exc_info.value.reason == reason
     for expected in expected_substrings:
         assert expected in msg
+
+
+async def test_sbe_oe_silent_network_cut_raises_heartbeat_timeout_and_closes_session() -> None:
+    keep_open = asyncio.Event()
+
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            # Negotiate 40 ms keepalive -> 3x = 120 ms liveness timeout.
+            writer.write(
+                encode_sofh(
+                    encode_fixp(
+                        EstablishmentAck(est.session_id, est.timestamp, 40, est.next_seq_no)
+                    )
+                )
+            )
+            await writer.drain()
+            await keep_open.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeOeClient(
+                account_id=42,
+                token="oe-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=False,
+            ) as oe:
+                await oe.connect()
+                assert oe.liveness_timeout_s == pytest.approx(0.12)
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError) as read_exc:
+                    await oe.read_message()
+                elapsed = time.monotonic() - start
+                assert elapsed < 1.0
+                assert isinstance(read_exc.value, SessionError)
+                assert isinstance(read_exc.value, XynthexError)
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.send_heartbeat()
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.new_order(
+                        cl_ord_id=1,
+                        instrument=1,
+                        side=Side.BUY,
+                        qty=1,
+                        ord_type=OrdType.LIMIT,
+                        price=10_000,
+                        tif=Tif.GTC,
+                    )
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.terminate(reason="done")
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.read_message()
+        finally:
+            keep_open.set()
+
+
+async def test_sbe_oe_quiet_healthy_session_with_heartbeats_stays_open() -> None:
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            writer.write(
+                encode_sofh(
+                    encode_fixp(
+                        EstablishmentAck(est.session_id, est.timestamp, 5000, est.next_seq_no)
+                    )
+                )
+            )
+            await writer.drain()
+
+            for seq in range(1, 6):
+                await asyncio.sleep(0.04)
+                writer.write(encode_sofh(encode_fixp(Sequence(next_seq_no=seq))))
+                await writer.drain()
+
+            hb = await read_sofh_msg(reader)
+            assert hb == Sequence(next_seq_no=1)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeOeClient(
+            account_id=42,
+            token="oe-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+            liveness_timeout_s=0.12,
+        ) as oe,
+    ):
+        await oe.connect()
+        assert oe.liveness_timeout_s == pytest.approx(0.12)
+        for seq in range(1, 6):
+            msg = await oe.read_message()
+            assert msg == Sequence(next_seq_no=seq)
+        await oe.send_heartbeat()

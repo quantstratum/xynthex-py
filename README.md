@@ -58,7 +58,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 - **Unified S1 Reason Codes, Cancel Reasons & Exception Hierarchy**:
   - Complete `ReasonCode` (`IntEnum`) covering all 35 Xynthex S1 reason codes (`0..34`, including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, and `ReasonCode.UNKNOWN_POSITION`) with canonical PascalCase `.wire_name` lookup.
   - Complete `CancelReason` (`IntEnum`, `0..12`, including `CancelReason.EXPIRED` and `CancelReason.PRICE_BAND`).
-  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param`, `detail`, and `retry_after` fields), `AuthError` (with `status_code`, `message`, and optional `retry_after`), `ProtocolError`, `SessionError`, and `CodecError`.
+  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param`, `detail`, and `retry_after` fields), `AuthError` (with `status_code`, `message`, and optional `retry_after`), `ProtocolError`, `SessionError`, `HeartbeatTimeoutError` (subclass of `SessionError`), and `CodecError`.
 - **Minimal Runtime Dependencies**:
   - Depends only on `httpx>=0.28.1` and `websockets>=15.0.1`.
   - The FIX 4.4, FIXP, SBE-OE, and SBE-MD wire codecs and async TLS transports are implemented purely with the Python standard library (`asyncio`, `ssl`, `struct`).
@@ -88,7 +88,7 @@ flowchart LR
 | Module | Role | Key Exports |
 |---|---|---|
 | `xynthex.types` | Default endpoints, exact `Dec128`, S1 `ReasonCode` (`0..34`), wire enums, and `AuthConfig` | `Dec128`, `ReasonCode`, `EXEC_INST_POST_ONLY`, `EXEC_INST_REDUCE_ONLY`, `Side`, `OrdType`, `Tif`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `CancelReason`, `AuthConfig` |
-| `xynthex.errors` | Typed exception hierarchy for HTTP, auth, session, protocol, and codec failures | `XynthexError`, `ApiError`, `AuthError`, `ProtocolError`, `SessionError`, `CodecError` |
+| `xynthex.errors` | Typed exception hierarchy for HTTP, auth, session, protocol, and codec failures | `XynthexError`, `ApiError`, `AuthError`, `ProtocolError`, `SessionError`, `HeartbeatTimeoutError`, `CodecError` |
 | `xynthex.auth` | Async account, session, deposit, and API key client (`/auth/*`) plus guest bootstrap | `AuthClient`, `bootstrap_guest`, `GuestSession`, `CreatedApiKey`, `ApiKeyRecord`, `DepositAccepted`, `GatewayToken`, `AccountRole`, `KeyScope`, `UserKind`, `MAX_DEPOSIT_QUANTA` |
 | `xynthex.rest` | Async REST client over `httpx.AsyncClient` with `Decimal` JSON decoding, run history (`runs`), account (`previousRun`, `SettledRow.atRunStart`, `ClosedTotals` via `collateral.closed`), positions, order entry (`symbol`/`instrument`), mass cancel, triggers, fills (`adl`, `run_id`), and session management | `RestClient` |
 | `xynthex.trading` | Pure order/TP-SL planners and Phase 2 composite trading actions over both REST and WebSocket | `RestTrading`, `WsTrading`, `plan_close_position`, `plan_close_all`, `build_tp_sl_tickets`, `TpSlRequest`, `TriggerTicket` |
@@ -360,7 +360,7 @@ asyncio.run(main())
 
 ### 4. FIX 4.4 Order Entry
 
-Keeping a FIX 4.4 session alive is the application's responsibility: `FixClient` does not send heartbeats automatically. Call `await fix.heartbeat()` at least once every `heartbeat_int` seconds (the `HeartBtInt (108)` negotiated in `logon()`, default `30` s; sending every `heartbeat_int / 2` seconds leaves margin for network delay), and reply to any incoming `FixTestRequest` with `await fix.heartbeat(test_req_id=msg.test_req_id)`. If the session stays quiet past the heartbeat window, the venue closes it. `FixClient` does not read in the background: after the venue closes the session, sends can continue returning without an error until the application reads the close.
+Keeping a FIX 4.4 session alive is the application's responsibility: `FixClient` does not send heartbeats automatically. Call `await fix.heartbeat()` at least once every `heartbeat_int` seconds (the `HeartBtInt (108)` negotiated in `logon()`, default `30` s; sending every `heartbeat_int / 2` seconds leaves margin for network delay), and reply to any incoming `FixTestRequest` with `await fix.heartbeat(test_req_id=msg.test_req_id)`. If the session stays quiet past the heartbeat window, the venue closes it. `FixClient` does not read in the background: the application must read (`read_parsed_message()`, `read_message()`, or `async for`) to notice a venue close or a silent network cut. If nothing is received from the server for 3x the negotiated `HeartBtInt (108)` (default ~90 s, overridable via `liveness_timeout_s`), the pending read raises `HeartbeatTimeoutError` (a subclass of `SessionError`), the session is marked closed, and every subsequent send or read raises the same `HeartbeatTimeoutError`. Any incoming server message resets the liveness deadline.
 
 ```python
 import asyncio
@@ -409,7 +409,7 @@ asyncio.run(main())
 
 ### 5. SBE Market Data
 
-`SbeMdClient` does not read in the background: read continuously with `await md.read_message()` or `async for msg in md` while subscribed so incoming frames and venue closes are observed promptly.
+`SbeMdClient` does not read in the background: read continuously with `await md.read_message()` or `async for msg in md` while subscribed so incoming frames, venue closes, and silent network cuts are observed promptly. If nothing is received from the server for 3x the negotiated `MdLogonAck.heartbeat_ms` (default ~15 s, overridable via `liveness_timeout_s`), the pending read raises `HeartbeatTimeoutError` (a subclass of `SessionError`), the session is marked closed, and every subsequent send or read raises the same `HeartbeatTimeoutError`. Any incoming server frame resets the liveness deadline.
 
 ```python
 import asyncio
@@ -432,7 +432,7 @@ asyncio.run(main())
 
 ### 6. SBE Order Entry (FIXP)
 
-Keeping an SBE Order Entry session alive is the application's responsibility: `SbeOeClient` does not send keepalives automatically. Call `await oe.send_heartbeat()` at least once every `keepalive_interval_ms` milliseconds (default `30_000` ms, returned on `EstablishmentAck.keepalive_interval`; sending every `ack.keepalive_interval / 2_000` seconds leaves margin for network delay). On the default idempotent flow `send_heartbeat()` emits FIXP `Sequence (8)`, and on an unsequenced flow it emits `UnsequencedHeartbeat (10)`. If the session stays quiet past the keepalive window, the venue terminates it with `keepalive interval lapsed`. `SbeOeClient` does not read in the background: after the venue closes or terminates the session, sends can continue returning without an error until the application reads the close.
+Keeping an SBE Order Entry session alive is the application's responsibility: `SbeOeClient` does not send keepalives automatically. Call `await oe.send_heartbeat()` at least once every `keepalive_interval_ms` milliseconds (default `30_000` ms, returned on `EstablishmentAck.keepalive_interval`; sending every `ack.keepalive_interval / 2_000` seconds leaves margin for network delay). On the default idempotent flow `send_heartbeat()` emits FIXP `Sequence (8)`, and on an unsequenced flow it emits `UnsequencedHeartbeat (10)`. If the session stays quiet past the keepalive window, the venue terminates it with `keepalive interval lapsed`. `SbeOeClient` does not read in the background: the application must read (`read_message()` or `async for`) to notice a venue close or a silent network cut. If nothing is received from the server for 3x the negotiated `EstablishmentAck.keepalive_interval` (default ~15 s at a 5 s keepalive, overridable via `liveness_timeout_s`), the pending read raises `HeartbeatTimeoutError` (a subclass of `SessionError`), the session is marked closed, and every subsequent send or read raises the same `HeartbeatTimeoutError`. Any incoming server frame resets the liveness deadline.
 
 ```python
 import asyncio
