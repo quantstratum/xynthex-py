@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
+import websockets
+from websockets.exceptions import ConnectionClosed
 
-from xynthex.errors import CodecError
+from xynthex.errors import CodecError, SessionError, XynthexError
 from xynthex.ws import (
     WS_MAX_CLIENT_FRAME_BYTES,
+    WsClient,
     build_cancel_order,
     build_cancel_trigger,
     build_close_session,
@@ -323,3 +327,28 @@ def test_ws_v1237_collateral_and_account_snapshot_closed() -> None:
         "fees": "-150",
         "funding": "75",
     }
+
+
+async def test_ws_send_on_server_closed_connection_raises_session_error() -> None:
+    server_closed = asyncio.Event()
+
+    async def handle_client(websocket: websockets.ServerConnection) -> None:
+        raw = await websocket.recv()
+        hello = json.loads(raw)
+        assert hello["type"] == "hello"
+        await websocket.send(json.dumps({"type": "welcome", "protocol": 1}))
+        await websocket.close()
+        server_closed.set()
+
+    async with websockets.serve(handle_client, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with WsClient(token="ws-tok", url=f"ws://127.0.0.1:{port}") as ws:
+            welcome = await ws.connect()
+            assert welcome["type"] == "welcome"
+            await server_closed.wait()
+            # Yield briefly so the client's reader processes the server Close frame.
+            await asyncio.sleep(0.05)
+            with pytest.raises(SessionError) as exc_info:
+                await ws.subscribe(req_id=1, scope="account")
+    assert isinstance(exc_info.value, XynthexError)
+    assert isinstance(exc_info.value.__cause__, ConnectionClosed)

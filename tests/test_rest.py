@@ -8,7 +8,7 @@ import json
 import httpx
 import pytest
 
-from xynthex.errors import ApiError, CodecError
+from xynthex.errors import ApiError, CodecError, XynthexError
 from xynthex.rest import RestClient
 
 
@@ -530,3 +530,32 @@ async def test_rest_client_v1237_account_collateral_closed() -> None:
             "fees": "-150",
             "funding": "75",
         }
+
+
+async def test_rest_client_429_sets_retry_after() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "1"},
+            json={"reason": "RateLimited"},
+        )
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as exc_info:
+            await client.orders()
+    err = exc_info.value
+    assert isinstance(err, XynthexError)
+    assert err.status_code == 429
+    assert err.reason == "RateLimited"
+    assert err.retry_after == 1
+    assert "retry_after=1s" in str(err)
+
+
+async def test_rest_client_error_without_retry_after_sets_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "soon"}, json={"reason": "RateLimited"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as exc_info:
+            await client.orders()
+    assert exc_info.value.retry_after is None

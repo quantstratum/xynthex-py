@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Self
 
-from xynthex._stream import close_writer
+from xynthex._stream import close_writer, write_and_drain
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.types import DEFAULT_FIX_HOST, DEFAULT_FIX_PORT, U64_MAX
 
@@ -437,7 +437,7 @@ async def read_fix_frame(reader: asyncio.StreamReader) -> bytes:
     try:
         begin_field = await reader.readuntil(SOH)
         len_field = await reader.readuntil(SOH)
-    except asyncio.IncompleteReadError as exc:
+    except (asyncio.IncompleteReadError, OSError) as exc:
         raise SessionError("fix connection closed by peer") from exc
     if not begin_field.startswith(b"8=") or not len_field.startswith(b"9="):
         raise CodecError(f"invalid fix framing header: {begin_field!r} {len_field!r}")
@@ -450,7 +450,7 @@ async def read_fix_frame(reader: asyncio.StreamReader) -> bytes:
     try:
         body = await reader.readexactly(body_len)
         trailer = await reader.readuntil(SOH)
-    except asyncio.IncompleteReadError as exc:
+    except (asyncio.IncompleteReadError, OSError) as exc:
         raise SessionError("fix connection closed mid-message") from exc
     return begin_field + len_field + body + trailer
 
@@ -531,8 +531,7 @@ class FixClient:
             target_comp_id=self._target_comp_id,
             body_fields=body_fields,
         )
-        self._writer.write(frame)
-        await self._writer.drain()
+        await write_and_drain(self._writer, frame, protocol="fix")
         self._seq_num += 1
         return seq
 

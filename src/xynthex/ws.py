@@ -324,7 +324,11 @@ class WsClient:
         """Encode and send a JSON client frame."""
         if self._conn is None:
             raise SessionError("ws client is not connected")
-        await self._conn.send(encode_ws_frame(frame))
+        encoded = encode_ws_frame(frame)
+        try:
+            await self._conn.send(encoded)
+        except (ConnectionClosed, OSError) as exc:
+            raise SessionError(f"ws connection closed: {exc}") from exc
 
     async def subscribe(
         self,
@@ -495,7 +499,7 @@ class WsClient:
             raise SessionError("ws client is not connected")
         try:
             raw = await self._conn.recv()
-        except ConnectionClosed as exc:
+        except (ConnectionClosed, OSError) as exc:
             raise SessionError(f"ws connection closed: {exc}") from exc
         return decode_ws_frame(raw)
 

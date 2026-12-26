@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
-from xynthex._stream import close_writer
+from xynthex._stream import close_writer, drain_writer, write_frame
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     SBE_HEADER_LEN,
@@ -1184,12 +1184,12 @@ class SbeOeClient:
 
     async def _send_raw(self, payload: bytes) -> None:
         writer = self._write_raw(payload)
-        await writer.drain()
+        await drain_writer(writer, protocol="sbe-oe")
 
     def _write_raw(self, payload: bytes) -> asyncio.StreamWriter:
         if self._writer is None:
             raise SessionError("sbe-oe client is not connected")
-        self._writer.write(encode_sofh(payload))
+        write_frame(self._writer, encode_sofh(payload), protocol="sbe-oe")
         return self._writer
 
     async def send_heartbeat(self) -> None:
@@ -1210,7 +1210,7 @@ class SbeOeClient:
         writer = self._write_raw(encode_oe(msg))
         # Counted before the wait: a heartbeat sent meanwhile names the next number.
         self._next_seq_no += 1
-        await writer.drain()
+        await drain_writer(writer, protocol="sbe-oe")
         return seq
 
     async def new_order(
@@ -1335,7 +1335,10 @@ class SbeOeClient:
         if self._reader is None:
             raise SessionError("sbe-oe client is not connected")
         while len(self._rx_buf) < needed:
-            chunk = await self._reader.read(needed - len(self._rx_buf))
+            try:
+                chunk = await self._reader.read(needed - len(self._rx_buf))
+            except OSError as exc:
+                raise SessionError(f"sbe-oe connection closed: {exc}") from exc
             if not chunk:
                 raise SessionError("sbe-oe connection closed by peer")
             self._rx_buf.extend(chunk)

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import struct
 from decimal import Decimal
 
 import pytest
 
+from xynthex.errors import SessionError, XynthexError
 from xynthex.sbe.codec import (
     SOFH_HEADER_LEN,
     SbeHeader,
@@ -394,3 +396,63 @@ async def test_sbe_oe_client_read_timeout_preserves_partial_frame(split_at: int)
         msg2 = await asyncio.wait_for(oe.read_message(), timeout=1.0)
         assert msg1 == first
         assert msg2 == second
+
+
+async def test_sbe_oe_send_on_server_closed_connection_raises_session_error() -> None:
+    handshake_done = asyncio.Event()
+    server_closed = asyncio.Event()
+
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        neg = await read_sofh_msg(reader)
+        assert isinstance(neg, Negotiate)
+        writer.write(
+            encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+        )
+        await writer.drain()
+
+        est = await read_sofh_msg(reader)
+        assert isinstance(est, Establish)
+        writer.write(
+            encode_sofh(
+                encode_fixp(
+                    EstablishmentAck(
+                        est.session_id, est.timestamp, est.keepalive_interval, est.next_seq_no
+                    )
+                )
+            )
+        )
+        await writer.drain()
+        await handshake_done.wait()
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+        await writer.wait_closed()
+        server_closed.set()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeOeClient(
+            account_id=42,
+            token="oe-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as oe,
+    ):
+        await oe.connect()
+        handshake_done.set()
+        await server_closed.wait()
+        await asyncio.sleep(0.05)
+        with pytest.raises(SessionError) as exc_info:
+            await oe.send_heartbeat()
+    assert isinstance(exc_info.value, XynthexError)
+    assert isinstance(exc_info.value.__cause__, OSError)

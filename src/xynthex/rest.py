@@ -47,6 +47,16 @@ def _decode_json_object(content: bytes, path: str) -> JsonDict:
     return parsed
 
 
+def _parse_retry_after(response: httpx.Response) -> int | None:
+    raw = response.headers.get("retry-after")
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if stripped.isdigit():
+        return int(stripped)
+    return None
+
+
 def _extract_error_info(response: httpx.Response) -> tuple[str, str | None, str | None]:
     try:
         payload = json.loads(response.content.decode("utf-8"))
@@ -127,6 +137,7 @@ class RestClient:
                 path=path,
                 param=param,
                 detail=detail,
+                retry_after=_parse_retry_after(response),
             )
         return _decode_json_object(response.content, path)
 

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import struct
 from decimal import Decimal
 
 import pytest
 
+from xynthex.errors import SessionError, XynthexError
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
     decode_md_length,
@@ -256,3 +259,41 @@ async def test_sbe_md_client_read_timeout_preserves_partial_frame(split_at: int)
         msg2 = await asyncio.wait_for(md.read_message(), timeout=1.0)
         assert msg1 == first
         assert msg2 == second
+
+
+async def test_sbe_md_send_on_server_closed_connection_raises_session_error() -> None:
+    handshake_done = asyncio.Event()
+    server_closed = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+        logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+        assert isinstance(logon, MdLogon)
+        writer.write(
+            encode_md_frame(
+                encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+            )
+        )
+        await writer.drain()
+        await handshake_done.wait()
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+        await writer.wait_closed()
+        server_closed.set()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(token="md-token", host="127.0.0.1", port=port, ssl_context=False) as md,
+    ):
+        await md.connect()
+        handshake_done.set()
+        await server_closed.wait()
+        await asyncio.sleep(0.05)
+        with pytest.raises(SessionError) as exc_info:
+            await md.subscribe(request_id=1, scope=MdScope.ALL)
+    assert isinstance(exc_info.value, XynthexError)
+    assert isinstance(exc_info.value.__cause__, OSError)

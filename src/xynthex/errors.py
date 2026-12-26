@@ -19,16 +19,20 @@ class ApiError(XynthexError):
         path: str | None = None,
         param: str | None = None,
         detail: str | None = None,
+        retry_after: int | None = None,
     ) -> None:
         self.status_code = status_code
         self.reason = reason
         self.path = path
         self.param = param
         self.detail = detail
+        self.retry_after = retry_after
         location = f" on {path}" if path else ""
         suffix = ""
         if param is not None:
             suffix += f" (param={param})"
+        if retry_after is not None:
+            suffix += f" (retry_after={retry_after}s)"
         if detail is not None:
             suffix += f" - {detail}"
         super().__init__(f"rest api error {status_code}{location}: {reason}{suffix}")

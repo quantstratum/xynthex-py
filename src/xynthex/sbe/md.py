@@ -9,7 +9,7 @@ import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
-from xynthex._stream import close_writer
+from xynthex._stream import close_writer, write_and_drain
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
@@ -1007,8 +1007,7 @@ class SbeMdClient:
         """Encode and transmit a length-prefixed SBE-MD message."""
         if self._writer is None:
             raise SessionError("sbe-md client is not connected")
-        self._writer.write(encode_md_frame(encode_md(msg)))
-        await self._writer.drain()
+        await write_and_drain(self._writer, encode_md_frame(encode_md(msg)), protocol="sbe-md")
 
     async def subscribe(
         self,
@@ -1038,7 +1037,10 @@ class SbeMdClient:
         if self._reader is None:
             raise SessionError("sbe-md client is not connected")
         while len(self._rx_buf) < needed:
-            chunk = await self._reader.read(needed - len(self._rx_buf))
+            try:
+                chunk = await self._reader.read(needed - len(self._rx_buf))
+            except OSError as exc:
+                raise SessionError(f"sbe-md connection closed: {exc}") from exc
             if not chunk:
                 raise SessionError("sbe-md connection closed by peer")
             self._rx_buf.extend(chunk)

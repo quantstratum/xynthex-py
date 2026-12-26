@@ -6,8 +6,32 @@ from __future__ import annotations
 import ssl
 from typing import TYPE_CHECKING
 
+from xynthex.errors import SessionError
+
 if TYPE_CHECKING:
     import asyncio
+
+
+def write_frame(writer: asyncio.StreamWriter, data: bytes, *, protocol: str) -> None:
+    """Write ``data`` to ``writer``, wrapping transport errors in ``SessionError``."""
+    try:
+        writer.write(data)
+    except OSError as exc:
+        raise SessionError(f"{protocol} send failed: {exc}") from exc
+
+
+async def drain_writer(writer: asyncio.StreamWriter, *, protocol: str) -> None:
+    """Drain ``writer``, wrapping transport errors in ``SessionError``."""
+    try:
+        await writer.drain()
+    except OSError as exc:
+        raise SessionError(f"{protocol} send failed: {exc}") from exc
+
+
+async def write_and_drain(writer: asyncio.StreamWriter, data: bytes, *, protocol: str) -> None:
+    """Write ``data`` to ``writer`` and drain it, wrapping transport errors in ``SessionError``."""
+    write_frame(writer, data, protocol=protocol)
+    await drain_writer(writer, protocol=protocol)
 
 
 async def close_writer(writer: asyncio.StreamWriter) -> None:
