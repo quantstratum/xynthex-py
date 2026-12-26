@@ -6,10 +6,12 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+import time
 from decimal import Decimal
 
 import pytest
 
+from xynthex import HeartbeatTimeoutError
 from xynthex.errors import CodecError, SessionError, XynthexError
 from xynthex.fix import (
     FixAccountReportStatus,
@@ -307,3 +309,151 @@ async def test_fix_send_on_server_closed_connection_raises_session_error() -> No
             await client.heartbeat()
     assert isinstance(exc_info.value, XynthexError)
     assert isinstance(exc_info.value.__cause__, OSError)
+
+
+async def test_fix_silent_network_cut_raises_heartbeat_timeout_and_closes_session() -> None:
+    keep_open = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            frame = await read_fix_frame(reader)
+            msg = decode_fix_message(frame)
+            assert msg.msg_type == "A"
+            ack = encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "30"), (20017, "6"), (20018, "0.001")],
+            )
+            writer.write(ack)
+            await writer.drain()
+            await keep_open.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with FixClient(
+                account_id=7,
+                token="my-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=False,
+                liveness_timeout_s=0.12,
+            ) as client:
+                await client.logon(heartbeat_int=30)
+                assert client.liveness_timeout_s == pytest.approx(0.12)
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError) as read_exc:
+                    await client.read_parsed_message()
+                elapsed = time.monotonic() - start
+                assert elapsed < 1.0
+                assert isinstance(read_exc.value, SessionError)
+                assert isinstance(read_exc.value, XynthexError)
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await client.heartbeat()
+                with pytest.raises(HeartbeatTimeoutError):
+                    await client.new_order_single(
+                        cl_ord_id=1,
+                        symbol="XYZ-USDC",
+                        side="1",
+                        order_qty=1,
+                        ord_type="2",
+                        price=Decimal("100"),
+                    )
+                with pytest.raises(HeartbeatTimeoutError):
+                    await client.read_message()
+        finally:
+            keep_open.set()
+
+
+async def test_fix_quiet_healthy_session_with_heartbeats_stays_open() -> None:
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            frame = await read_fix_frame(reader)
+            msg = decode_fix_message(frame)
+            assert msg.msg_type == "A"
+            ack = encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "12"), (20017, "6"), (20018, "0.001")],
+            )
+            writer.write(ack)
+            await writer.drain()
+
+            for seq in range(2, 7):
+                await asyncio.sleep(0.04)
+                hb = encode_fix_message(
+                    msg_type="0",
+                    seq_num=seq,
+                    sender_comp_id="XYNTHEX",
+                    target_comp_id="ACC7",
+                )
+                writer.write(hb)
+                await writer.drain()
+            # Drain client's final heartbeat before closing.
+            await read_fix_frame(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+            liveness_timeout_s=0.12,
+        ) as client,
+    ):
+        await client.logon(heartbeat_int=12)
+        for _ in range(5):
+            msg = await client.read_parsed_message()
+            assert isinstance(msg, FixHeartbeat)
+        await client.heartbeat()
+
+
+async def test_fix_negotiated_liveness_timeout_is_3x_heartbeat() -> None:
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await read_fix_frame(reader)
+            ack = encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "12")],
+            )
+            writer.write(ack)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as client,
+    ):
+        assert client.liveness_timeout_s == pytest.approx(90.0)
+        await client.logon(heartbeat_int=30)
+        assert client.liveness_timeout_s == pytest.approx(36.0)

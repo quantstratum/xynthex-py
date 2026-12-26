@@ -6,10 +6,12 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+import time
 from decimal import Decimal
 
 import pytest
 
+from xynthex import HeartbeatTimeoutError
 from xynthex.errors import SessionError, XynthexError
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
@@ -297,3 +299,95 @@ async def test_sbe_md_send_on_server_closed_connection_raises_session_error() ->
             await md.subscribe(request_id=1, scope=MdScope.ALL)
     assert isinstance(exc_info.value, XynthexError)
     assert isinstance(exc_info.value.__cause__, OSError)
+
+
+async def test_sbe_md_silent_network_cut_raises_heartbeat_timeout_and_closes_session() -> None:
+    keep_open = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            # Negotiate 40 ms heartbeat -> 3x = 120 ms liveness timeout.
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 40, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+            await keep_open.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeMdClient(
+                token="md-token", host="127.0.0.1", port=port, ssl_context=False
+            ) as md:
+                assert md.liveness_timeout_s == pytest.approx(15.0)
+                await md.connect()
+                assert md.liveness_timeout_s == pytest.approx(0.12)
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError) as read_exc:
+                    await md.read_message()
+                elapsed = time.monotonic() - start
+                assert elapsed < 1.0
+                assert isinstance(read_exc.value, SessionError)
+                assert isinstance(read_exc.value, XynthexError)
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.subscribe(request_id=1, scope=MdScope.ALL)
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.read_message()
+        finally:
+            keep_open.set()
+
+
+async def test_sbe_md_quiet_healthy_session_with_heartbeats_stays_open() -> None:
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+
+            for seq in range(1, 6):
+                await asyncio.sleep(0.04)
+                writer.write(encode_md_frame(encode_md(Heartbeat(feed_seq=seq, release_t=seq))))
+                await writer.drain()
+
+            prefix2 = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            sub = decode_md(await reader.readexactly(decode_md_length(prefix2)))
+            assert isinstance(sub, Subscribe)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(
+            token="md-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+            liveness_timeout_s=0.12,
+        ) as md,
+    ):
+        await md.connect()
+        assert md.liveness_timeout_s == pytest.approx(0.12)
+        for seq in range(1, 6):
+            msg = await md.read_message()
+            assert msg == Heartbeat(feed_seq=seq, release_t=seq)
+        await md.subscribe(request_id=1, scope=MdScope.ALL)
