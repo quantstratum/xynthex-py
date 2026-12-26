@@ -598,7 +598,11 @@ class FixClient:
         account: str | None = None,
         transact_time: str | None = None,
     ) -> int:
-        """Send ``NewOrderSingle (D)``."""
+        """Send ``NewOrderSingle (D)``.
+
+        ``oco_group`` (tag 20021) is a shared OCO group identifier across linked legs
+        (``0`` or ``None`` if none), not a partner ``cl_ord_id``.
+        """
         if symbol is None and security_id is None:
             raise CodecError("new_order_single requires symbol (55) and/or security_id (48)")
         if oco_group is not None and not (0 <= oco_group <= U64_MAX):

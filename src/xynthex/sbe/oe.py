@@ -180,7 +180,11 @@ class ReportReplayRequest:
 
 @dataclass(frozen=True, slots=True)
 class PlaceTrigger:
-    """PlaceTrigger (template 105, block 66)."""
+    """PlaceTrigger (template 105, block 66).
+
+    ``oco`` is a shared OCO group identifier across linked legs (``0`` if none),
+    not a partner ``cl_ord_id``.
+    """
 
     cl_ord_id: int
     instrument: int
@@ -1291,7 +1295,11 @@ class SbeOeClient:
         reduce_only: bool = False,
         oco: int = 0,
     ) -> int:
-        """Send ``PlaceTrigger (105)``."""
+        """Send ``PlaceTrigger (105)``.
+
+        ``oco`` is a shared OCO group identifier across linked legs (``0`` if none),
+        not a partner ``cl_ord_id``. Manually cancelling one leg does not cancel sibling legs.
+        """
         return await self.send_app_message(
             PlaceTrigger(
                 cl_ord_id=cl_ord_id,
@@ -1310,7 +1318,10 @@ class SbeOeClient:
         )
 
     async def cancel_trigger(self, *, cl_ord_id: int) -> int:
-        """Send ``CancelTrigger (106)``."""
+        """Send ``CancelTrigger (106)``.
+
+        A trigger can only be cancelled from the same session that placed it.
+        """
         return await self.send_app_message(CancelTrigger(cl_ord_id=cl_ord_id))
 
     async def mass_cancel(
