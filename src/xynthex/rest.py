@@ -454,7 +454,13 @@ class RestClient:
         reduce_only: bool = False,
         oco: int | None = None,
     ) -> JsonDict:
-        """``POST /api/v1/triggers`` (accepts HTTP 200 and 202)."""
+        """``POST /api/v1/triggers`` (accepts HTTP 200 and 202).
+
+        For market child triggers (``ord_type="market"``), omit ``price`` and ``tif``.
+        ``oco`` is a shared OCO group identifier across linked legs (``None`` or ``0`` if none),
+        not a partner ``clOrdId``. Manually cancelling one leg does not cancel the other leg;
+        only a firing leg causes the venue to cancel the rest of the OCO group.
+        """
         body: JsonDict = {
             "clOrdId": _u64_str(cl_ord_id, "clOrdId"),
             "instrument": instrument,
@@ -476,7 +482,11 @@ class RestClient:
         return await self._post("/api/v1/triggers", json_body=body)
 
     async def cancel_trigger(self, cl_ord_id: int) -> JsonDict:
-        """``DELETE /api/v1/triggers/{clOrdId}`` (accepts HTTP 200 and 202)."""
+        """``DELETE /api/v1/triggers/{clOrdId}`` (accepts HTTP 200 and 202).
+
+        A trigger can only be cancelled from the same session that placed it. Manually
+        cancelling one leg of an OCO group does not cancel sibling legs.
+        """
         return await self._delete(f"/api/v1/triggers/{_u64_str(cl_ord_id, 'clOrdId')}")
 
     async def fills(

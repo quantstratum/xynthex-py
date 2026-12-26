@@ -217,7 +217,12 @@ def build_place_trigger(
     reduce_only: bool = False,
     oco: int = 0,
 ) -> WsFrame:
-    """Build a ``placeTrigger`` client frame."""
+    """Build a ``placeTrigger`` client frame.
+
+    For market child triggers (``ord_type="market"``), set ``price=0`` and ``tif=""``.
+    ``oco`` is a shared OCO group identifier across linked legs (``0`` if none), not a
+    partner ``clOrdId``. Manually cancelling one leg does not cancel sibling legs.
+    """
     return {
         "type": "placeTrigger",
         "reqId": _u64_str(req_id, "reqId"),
@@ -237,7 +242,10 @@ def build_place_trigger(
 
 
 def build_cancel_trigger(*, req_id: int, cl_ord_id: int) -> WsFrame:
-    """Build a ``cancelTrigger`` client frame."""
+    """Build a ``cancelTrigger`` client frame.
+
+    A trigger can only be cancelled from the same session that placed it.
+    """
     return {
         "type": "cancelTrigger",
         "reqId": _u64_str(req_id, "reqId"),
@@ -470,7 +478,11 @@ class WsClient:
         reduce_only: bool = False,
         oco: int = 0,
     ) -> None:
-        """Send a ``placeTrigger`` frame."""
+        """Send a ``placeTrigger`` frame.
+
+        ``oco`` is a shared OCO group identifier across linked legs (``0`` if none), not a
+        partner ``clOrdId``. Manually cancelling one leg does not cancel sibling legs.
+        """
         await self.send_frame(
             build_place_trigger(
                 req_id=req_id,
@@ -490,7 +502,10 @@ class WsClient:
         )
 
     async def cancel_trigger(self, *, req_id: int, cl_ord_id: int) -> None:
-        """Send a ``cancelTrigger`` frame."""
+        """Send a ``cancelTrigger`` frame.
+
+        A trigger can only be cancelled from the same session that placed it.
+        """
         await self.send_frame(build_cancel_trigger(req_id=req_id, cl_ord_id=cl_ord_id))
 
     async def recv(self) -> WsFrame:

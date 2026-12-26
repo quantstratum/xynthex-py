@@ -22,6 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.8.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths + Phase 2 composite actions) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -37,6 +38,9 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
   - Supports both in-memory `xynthex_session` cookie mode (captured from `Set-Cookie` on guest sign-in and refreshed on `gateway_token`, cleared on `logout`) and `account`-scoped API key Bearer mode.
   - One-call `bootstrap_guest()` helper that creates a temporary 24-hour guest account, optionally configures role and cancel-on-disconnect, deposits test funds, mints a scoped API key, and returns a `GuestSession` with a ready-to-use `RestClient`.
   - Automatic redaction of secret API key tokens, gateway tokens, and session cookies in `repr()`.
+- **Composite Trading Actions (`xynthex.trading`)**:
+  - Protocol-agnostic, exact-integer planners (`plan_close_position`, `plan_close_all`, `build_tp_sl_tickets`) plus symmetric async helpers for both REST (`RestTrading`) and WebSocket (`WsTrading`): `close_position`, `close_all_positions`, `cancel_all_orders`, `place_tp_sl`, `replace_triggers`, and opt-in `place_triggers_again`.
+  - Automatic OCO rollback if leg 2 of a TP/SL pair is rejected, safe place-new-before-cancel-old trigger replacement, and multi-session cancel-all (single mass cancel for own session plus individual `orderId` cancels for other sessions).
 - **All Five Async TLS Gateways in One Package**:
   - **REST API** (`RestClient`): Market data, run history (`run`, `runs(before=..., limit=...)`), instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, account summary (`account`, including `AccountAnswer.previousRun`, `SettledRow.atRunStart`, and `ClosedTotals` via `collateral.closed`), paginated & filtered positions with optional Greeks (`positions`, `position`), full order entry (`place_order(instrument=..., symbol=...)`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills(from_seq=..., limit=..., adl=..., run_id=...)`), session management (`session`, `close_session`), and public `/auth/config` discovery.
   - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates (including `ClosedTotals` via `collateral.closed` on `collateral` and `accountSnapshot`), session takeover (`open_session(..., takeover=True)` / `sessionClosed` `"takenOver"`), order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
@@ -87,6 +91,7 @@ flowchart LR
 | `xynthex.errors` | Typed exception hierarchy for HTTP, auth, session, protocol, and codec failures | `XynthexError`, `ApiError`, `AuthError`, `ProtocolError`, `SessionError`, `CodecError` |
 | `xynthex.auth` | Async account, session, deposit, and API key client (`/auth/*`) plus guest bootstrap | `AuthClient`, `bootstrap_guest`, `GuestSession`, `CreatedApiKey`, `ApiKeyRecord`, `DepositAccepted`, `GatewayToken`, `AccountRole`, `KeyScope`, `UserKind`, `MAX_DEPOSIT_QUANTA` |
 | `xynthex.rest` | Async REST client over `httpx.AsyncClient` with `Decimal` JSON decoding, run history (`runs`), account (`previousRun`, `SettledRow.atRunStart`, `ClosedTotals` via `collateral.closed`), positions, order entry (`symbol`/`instrument`), mass cancel, triggers, fills (`adl`, `run_id`), and session management | `RestClient` |
+| `xynthex.trading` | Pure order/TP-SL planners and Phase 2 composite trading actions over both REST and WebSocket | `RestTrading`, `WsTrading`, `plan_close_position`, `plan_close_all`, `build_tp_sl_tickets`, `TpSlRequest`, `TriggerTicket` |
 | `xynthex.ws` | Async WebSocket client and compact JSON frame builders with 64 KiB frame validation | `WsClient`, `build_hello`, `build_subscribe`, `build_new_order`, `build_mass_cancel`, `build_place_trigger` |
 | `xynthex.fix` | Async FIX 4.4 TLS client, `BodyLength`/`CheckSum` codec, and typed message parsers | `FixClient`, `FixMessage`, `FixLogonAck`, `FixExecutionReport`, `FixMassCancelReport`, `encode_fix_message`, `decode_fix_message` |
 | `xynthex.sbe.codec` | Low-level SOFH, 4B LE framing, 8B SBE header, repeating groups, `Ticks128`, `Quanta128`, and `Dec128` | `SbeHeader`, `encode_sofh`, `decode_sofh`, `encode_md_frame`, `decode_md_frame`, `encode_dec128`, `decode_dec128` |
@@ -106,24 +111,38 @@ Google OIDC sign-in (`/auth/google/login` and `/auth/google/callback`) is browse
 2. In the account panel, create an Ed25519 API key with the `account` scope (plus `trade` if the same key will trade).
 3. Pass that key to `AuthClient(api_key="...")` to manage your account, deposit test funds, and rotate or revoke keys from Python without needing a browser cookie.
 
-### Web-to-Client Action Mapping
+### Web Action Parity (Phase 1 & Phase 2)
 
-| Web Terminal Action | HTTP Endpoint | `xynthex` Method | Auth Mode |
-|---|---|---|---|
-| Check auth service health | `GET /auth/health` | `AuthClient.health()` | Public |
-| Discover endpoints & sign-in options | `GET /auth/config` | `AuthClient.config()` / `RestClient.auth_config()` | Public |
-| Download auth OpenAPI schema | `GET /auth/openapi.json` | `AuthClient.openapi()` | Public |
-| Start 24-hour guest account | `POST /auth/guest` | `AuthClient.create_guest()` / `bootstrap_guest()` | Public (sets session cookie) |
-| Sign out (deletes guest account & revokes keys) | `POST /auth/logout` | `AuthClient.logout()` | Session cookie |
-| View signed-in profile & account ID | `GET /auth/me` | `AuthClient.me()` | Session or `account` key |
-| Change trading role / cancel-on-disconnect | `PATCH /auth/account` | `AuthClient.update_account(...)` | Session or `account` key |
-| Deposit test cash / base quanta | `POST /auth/deposit` | `AuthClient.deposit(cash=..., base=...)` | Session or `account` key |
-| List personal API keys | `GET /auth/api-keys` | `AuthClient.list_api_keys()` | Session or `account` key |
-| Create scoped Ed25519 API key | `POST /auth/api-keys` | `AuthClient.create_api_key(...)` | Session or `account` key |
-| Revoke an API key | `DELETE /auth/api-keys/{id}` | `AuthClient.revoke_api_key(key_id, allow_self=...)` | Session or `account` key |
-| Mint 15-minute web gateway token | `POST /auth/gateway-token` | `AuthClient.gateway_token()` | Session cookie only |
-| Inspect account, equity, positions & orders | `GET /api/v1/*` | `RestClient.account()`, `equity()`, `positions()`, `orders()` | `trade` key |
-| Place, replace, cancel & mass-cancel orders | `POST`/`PUT`/`DELETE /api/v1/orders*` | `RestClient.place_order()`, `WsClient`, `FixClient`, `SbeOeClient` | `trade` key |
+| Phase | Web Terminal Action | Endpoint / Protocol | `xynthex` Function / Method | Auth Mode |
+|---|---|---|---|---|
+| Phase 1 | Check auth service health | `GET /auth/health` | `AuthClient.health()` | Public |
+| Phase 1 | Discover endpoints & sign-in options | `GET /auth/config` | `AuthClient.config()` / `RestClient.auth_config()` | Public |
+| Phase 1 | Download auth OpenAPI schema | `GET /auth/openapi.json` | `AuthClient.openapi()` | Public |
+| Phase 1 | Start 24-hour guest account | `POST /auth/guest` | `AuthClient.create_guest()` / `bootstrap_guest()` | Public (sets session cookie) |
+| Phase 1 | Sign out (deletes guest account & revokes keys) | `POST /auth/logout` | `AuthClient.logout()` | Session cookie |
+| Phase 1 | View signed-in profile & account ID | `GET /auth/me` | `AuthClient.me()` | Session or `account` key |
+| Phase 1 | Change trading role / cancel-on-disconnect | `PATCH /auth/account` | `AuthClient.update_account(...)` | Session or `account` key |
+| Phase 1 | Deposit test cash / base quanta | `POST /auth/deposit` | `AuthClient.deposit(cash=..., base=...)` | Session or `account` key |
+| Phase 1 | List personal API keys | `GET /auth/api-keys` | `AuthClient.list_api_keys()` | Session or `account` key |
+| Phase 1 | Create scoped Ed25519 API key | `POST /auth/api-keys` | `AuthClient.create_api_key(...)` | Session or `account` key |
+| Phase 1 | Revoke an API key | `DELETE /auth/api-keys/{id}` | `AuthClient.revoke_api_key(key_id, allow_self=...)` | Session or `account` key |
+| Phase 1 | Mint 15-minute web gateway token | `POST /auth/gateway-token` | `AuthClient.gateway_token()` | Session cookie only |
+| Phase 1 | Inspect account, equity, positions & orders | `GET /api/v1/*` | `RestClient.account()`, `equity()`, `positions()`, `orders()` | `trade` key |
+| Phase 1 | Place, replace, cancel & mass-cancel orders | `POST`/`PUT`/`DELETE /api/v1/orders*` | `RestClient.place_order()`, `WsClient`, `FixClient`, `SbeOeClient` | `trade` key |
+| Phase 2 | Plan single-position or full-portfolio market close | Pure (protocol-agnostic) | `plan_close_position()`, `plan_close_all()` | Offline |
+| Phase 2 | Build TP/SL trigger tickets | Pure (protocol-agnostic) | `build_tp_sl_tickets(TpSlRequest(...))` | Offline |
+| Phase 2 | Close a single position at market (reduce-only) | REST `POST /api/v1/orders` / WS `newOrder` | `RestTrading.close_position()`, `WsTrading.close_position()` | `trade` key |
+| Phase 2 | Close all derivative positions (skipping spot & oversize unless split) | REST / WS | `RestTrading.close_all_positions()`, `WsTrading.close_all_positions()` | `trade` key |
+| Phase 2 | Cancel all open account orders across all sessions | REST `DELETE /api/v1/orders` + `{orderId}` / WS `massCancel` + `cancelOrder` | `RestTrading.cancel_all_orders()`, `WsTrading.cancel_all_orders()` | `trade` key |
+| Phase 2 | Place 1-leg or 2-leg OCO TP/SL triggers with automatic rollback | REST `POST /api/v1/triggers` / WS `placeTrigger` | `RestTrading.place_tp_sl()`, `WsTrading.place_tp_sl()` | `trade` key |
+| Phase 2 | Safely replace triggers (place new reduce-only first, cancel old on success) | REST / WS | `RestTrading.replace_triggers()`, `WsTrading.replace_triggers()` | `trade` key |
+| Phase 2 | Re-place lost trigger groups with fresh `clOrdId`s (opt-in only) | REST / WS | `RestTrading.place_triggers_again()`, `WsTrading.place_triggers_again()` | `trade` key |
+
+Important trigger and OCO rules:
+
+- **Same-session trigger cancellation**: A trigger can only be cancelled from the same session that placed it (the WebSocket session that placed it, or the REST session if placed over REST).
+- **OCO semantics**: `oco` is a shared OCO group identifier across linked legs (`0` or omitted if none), not a partner `clOrdId`. Manually cancelling one leg of an OCO pair does **not** cancel the other leg; only a firing leg causes the venue to cancel the rest of the OCO group.
+- **Opt-in re-placement**: `place_triggers_again` is strictly opt-in and never runs automatically on reconnect or session reset.
 
 | Gateway / Endpoint | Default Target | Transport & Framing | Authentication | Frame Limit |
 |---|---|---|---|---|
@@ -207,7 +226,82 @@ asyncio.run(main())
 
 Set your API token (and numeric `account_id` for FIX 4.4 and SBE-OE) from [xynthex.quantstratum.com](https://xynthex.quantstratum.com) for the protocol examples below.
 
-### 1. REST API & Endpoint Discovery
+### 1. Composite Trading Actions (`RestTrading` & `WsTrading`)
+
+Run directly against `https://xynthex.quantstratum.com` using a temporary guest account that is always cleaned up in `finally`:
+
+```python
+import asyncio
+from xynthex import RestTrading, TpSlRequest, bootstrap_guest, build_tp_sl_tickets
+
+
+async def main() -> None:
+    guest = await bootstrap_guest(
+        base_url="https://xynthex.quantstratum.com",
+        label="phase2-demo",
+        role="retail",
+        cancel_on_disconnect=True,
+        cash=100_000_000_000,
+        scopes=("trade", "account"),
+    )
+    try:
+        trading = RestTrading(guest.rest, start_cl_ord_id=1_000)
+
+        # Pick the first active perpetual instrument.
+        insts = await guest.rest.instruments(status="active")
+        perp = next(i for i in insts["instruments"] if i["kind"] == "Perpetual")
+        inst_id = int(perp["instrument"])
+
+        # Open a small long position at market (REST market orders omit tif and price).
+        await guest.rest.place_order(
+            cl_ord_id=trading.next_cl_ord_id(),
+            instrument=inst_id,
+            side="buy",
+            qty=2,
+            ord_type="market",
+        )
+
+        # Attach a 2-leg OCO TP/SL pair (shared oco = first leg clOrdId; rolls back if leg 2 fails).
+        book = await guest.rest.book(inst_id)
+        mid_tick = int(book["book"]["levels"][0]["price"])
+        tpsl = await trading.place_tp_sl(
+            TpSlRequest(
+                instrument=inst_id,
+                position_lots=2,
+                tp_level=mid_tick + 50,
+                sl_level=max(1, mid_tick - 50),
+            )
+        )
+        print("tp/sl placed:", [p.cl_ord_id for p in tpsl.placed], "oco:", tpsl.oco_group)
+
+        # Safely replace TP/SL: places new reduce-only pair first, then cancels old legs.
+        if tpsl.placed:
+            new_tickets = build_tp_sl_tickets(
+                TpSlRequest(
+                    instrument=inst_id,
+                    position_lots=2,
+                    tp_level=mid_tick + 60,
+                    sl_level=max(1, mid_tick - 40),
+                )
+            )
+            rep = await trading.replace_triggers(
+                old_cl_ord_ids=[p.cl_ord_id for p in tpsl.placed],
+                new_tickets=new_tickets,
+            )
+            print("replaced:", [p.cl_ord_id for p in rep.placed_new], "old_kept:", rep.old_kept)
+
+        # Cancel all open orders across sessions and close all derivative positions.
+        cancelled = await trading.cancel_all_orders()
+        closed = await trading.close_all_positions(split_oversize=False)
+        print("cancelled:", cancelled.mass_cancelled_count, "closed:", len(closed.sent))
+    finally:
+        await guest.close(logout=True)
+
+
+asyncio.run(main())
+```
+
+### 2. REST API & Endpoint Discovery
 
 ```python
 import asyncio
@@ -227,7 +321,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### 2. WebSocket (Market Data & Order Entry)
+### 3. WebSocket (Market Data & Order Entry)
 
 ```python
 import asyncio
@@ -260,7 +354,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### 3. FIX 4.4 Order Entry
+### 4. FIX 4.4 Order Entry
 
 Keeping a FIX 4.4 session alive is the application's responsibility: `FixClient` does not send heartbeats automatically. Call `await fix.heartbeat()` at least once every `heartbeat_int` seconds (the `HeartBtInt (108)` negotiated in `logon()`, default `30` s; sending every `heartbeat_int / 2` seconds leaves margin for network delay), and reply to any incoming `FixTestRequest` with `await fix.heartbeat(test_req_id=msg.test_req_id)`. If the session stays quiet past the heartbeat window, the venue closes it.
 
@@ -309,7 +403,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### 4. SBE Market Data
+### 5. SBE Market Data
 
 ```python
 import asyncio
@@ -330,7 +424,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### 5. SBE Order Entry (FIXP)
+### 6. SBE Order Entry (FIXP)
 
 Keeping an SBE Order Entry session alive is the application's responsibility: `SbeOeClient` does not send keepalives automatically. Call `await oe.send_heartbeat()` at least once every `keepalive_interval_ms` milliseconds (default `30_000` ms, returned on `EstablishmentAck.keepalive_interval`; sending every `ack.keepalive_interval / 2_000` seconds leaves margin for network delay). On the default idempotent flow `send_heartbeat()` emits FIXP `Sequence (8)`, and on an unsequenced flow it emits `UnsequencedHeartbeat (10)`. If the session stays quiet past the keepalive window, the venue terminates it with `keepalive interval lapsed`.
 
@@ -391,6 +485,7 @@ xynthex-py/
 │       ├── types.py          # Dec128, ReasonCode (0..34), wire enums, AuthConfig
 │       ├── auth.py           # Async account, session, deposit, and API key client (/auth/*)
 │       ├── rest.py           # Async REST client (/api/v1/* and /auth/config)
+│       ├── trading.py        # Pure close/TP-SL planners and Phase 2 REST/WS composite actions
 │       ├── ws.py             # Async WebSocket client and JSON frame builders (/ws)
 │       ├── fix.py            # Async FIX 4.4 TLS client and SOH tag-value codec (:9878)
 │       └── sbe/
