@@ -8,8 +8,12 @@ import socket
 import struct
 import time
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    import ssl
 
 from xynthex import HeartbeatTimeoutError
 from xynthex.errors import SessionError, XynthexError
@@ -393,7 +397,10 @@ async def test_sbe_md_quiet_healthy_session_with_heartbeats_stays_open() -> None
         await md.subscribe(request_id=1, scope=MdScope.ALL)
 
 
-async def test_sbe_md_application_read_pause_longer_than_liveness_timeout_stays_alive() -> None:
+async def test_sbe_md_application_read_pause_longer_than_liveness_timeout_stays_alive(
+    tls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ctx, client_ctx = tls_contexts
     sub_received = asyncio.Event()
     received_req_ids: list[int] = []
 
@@ -423,7 +430,7 @@ async def test_sbe_md_application_read_pause_longer_than_liveness_timeout_stays_
             writer.close()
             await writer.wait_closed()
 
-    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0, ssl=server_ctx)
     port = server.sockets[0].getsockname()[1]
     async with (
         server,
@@ -431,7 +438,7 @@ async def test_sbe_md_application_read_pause_longer_than_liveness_timeout_stays_
             token="md-token",
             host="127.0.0.1",
             port=port,
-            ssl_context=False,
+            ssl_context=client_ctx,
             liveness_timeout_s=0.10,
         ) as md,
     ):
@@ -446,7 +453,7 @@ async def test_sbe_md_application_read_pause_longer_than_liveness_timeout_stays_
     assert received_req_ids == [9]
 
 
-async def test_sbe_md_silent_server_after_pause_times_out_from_read_start() -> None:
+async def test_sbe_md_silent_server_after_pause_times_out_immediately() -> None:
     keep_open = asyncio.Event()
 
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -480,11 +487,122 @@ async def test_sbe_md_silent_server_after_pause_times_out_from_read_start() -> N
                 with pytest.raises(HeartbeatTimeoutError):
                     await md.read_message()
                 elapsed = time.monotonic() - start
-                assert 0.09 <= elapsed < 1.0
+                assert elapsed < 0.5
 
                 with pytest.raises(HeartbeatTimeoutError):
                     await md.subscribe(request_id=1, scope=MdScope.ALL)
                 with pytest.raises(HeartbeatTimeoutError):
                     await md.read_message()
+        finally:
+            keep_open.set()
+
+
+async def test_sbe_md_tls_silent_cut_raises_heartbeat_timeout_immediately(
+    tls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ctx, client_ctx = tls_contexts
+    keep_open = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+            # Stop reading so TLS close_notify from the client is never answered.
+            assert isinstance(writer.transport, asyncio.ReadTransport)
+            writer.transport.pause_reading()
+            await keep_open.wait()
+        finally:
+            writer.transport.abort()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0, ssl=server_ctx)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeMdClient(
+                token="md-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=client_ctx,
+                liveness_timeout_s=0.15,
+            ) as md:
+                await md.connect()
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError) as read_exc:
+                    await md.read_message()
+                elapsed = time.monotonic() - start
+                assert type(read_exc.value) is HeartbeatTimeoutError
+                assert elapsed < 1.0
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.subscribe(request_id=1, scope=MdScope.ALL)
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.read_message()
+        finally:
+            keep_open.set()
+
+
+async def test_sbe_md_tls_repeated_cancelled_reads_detect_silent_cut(
+    tls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ctx, client_ctx = tls_contexts
+    keep_open = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+            assert isinstance(writer.transport, asyncio.ReadTransport)
+            writer.transport.pause_reading()
+            await keep_open.wait()
+        finally:
+            writer.transport.abort()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0, ssl=server_ctx)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeMdClient(
+                token="md-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=client_ctx,
+                liveness_timeout_s=0.15,
+            ) as md:
+                await md.connect()
+
+                start = time.monotonic()
+                caller_timeouts = 0
+                caught: HeartbeatTimeoutError | None = None
+                for _ in range(10):
+                    try:
+                        await asyncio.wait_for(md.read_message(), timeout=0.04)
+                    except HeartbeatTimeoutError as exc:
+                        caught = exc
+                        break
+                    except TimeoutError:
+                        caller_timeouts += 1
+                elapsed = time.monotonic() - start
+                assert caught is not None
+                assert type(caught) is HeartbeatTimeoutError
+                assert caller_timeouts >= 1
+                assert elapsed < 1.0
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.subscribe(request_id=1, scope=MdScope.ALL)
         finally:
             keep_open.set()

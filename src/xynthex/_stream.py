@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import ssl
-from typing import TYPE_CHECKING
+import time
 
 from xynthex.errors import SessionError
-
-if TYPE_CHECKING:
-    import asyncio
 
 
 def write_frame(writer: asyncio.StreamWriter, data: bytes, *, protocol: str) -> None:
@@ -48,3 +47,33 @@ async def close_writer(writer: asyncio.StreamWriter) -> None:
         await writer.wait_closed()
     except (ssl.SSLError, ConnectionError):
         return
+
+
+def abort_writer(writer: asyncio.StreamWriter) -> None:
+    """Abort ``writer`` immediately without waiting for TLS ``close_notify``.
+
+    Used after a liveness timeout when the peer is already considered dead:
+    awaiting ``writer.wait_closed()`` on a silent TLS socket blocks for the
+    TLS shutdown timeout and raises ``TimeoutError``.
+    """
+    with contextlib.suppress(Exception):
+        transport: asyncio.WriteTransport | None = writer.transport
+        if transport is not None:
+            transport.abort()
+        else:
+            writer.close()
+
+
+async def compute_read_timeout(deadline: float) -> float:
+    """Return remaining liveness budget, yielding once if already expired.
+
+    When the deadline has already passed, yielding one event-loop turn lets the
+    selector feed any already-arrived kernel/TLS bytes into ``StreamReader`` so
+    a subsequent ``asyncio.timeout(0)`` read consumes buffered data before
+    judging the session dead.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        await asyncio.sleep(0)
+        return 0.0
+    return remaining

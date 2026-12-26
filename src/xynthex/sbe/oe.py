@@ -11,7 +11,13 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn, Self
 
-from xynthex._stream import close_writer, drain_writer, write_frame
+from xynthex._stream import (
+    abort_writer,
+    close_writer,
+    compute_read_timeout,
+    drain_writer,
+    write_frame,
+)
 from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     SBE_HEADER_LEN,
@@ -1126,6 +1132,7 @@ class SbeOeClient:
             _LIVENESS_MULTIPLIER * fallback_s if liveness_timeout_s is None else liveness_timeout_s
         )
         self._terminal_error: HeartbeatTimeoutError | None = None
+        self._last_rx_monotonic: float = time.monotonic()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._rx_buf: bytearray = bytearray()
@@ -1160,6 +1167,7 @@ class SbeOeClient:
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
             timeout=self._connect_timeout,
         )
+        self._last_rx_monotonic = time.monotonic()
         creds_bytes = encode_oe(
             Credentials(account=self._account_id, cod=int(self._cod), secret=self._token)
         )
@@ -1258,12 +1266,17 @@ class SbeOeClient:
         if writer is not None:
             await close_writer(writer)
 
-    async def _fail_heartbeat_timeout(self) -> NoReturn:
+    def _fail_heartbeat_timeout(self) -> NoReturn:
         err = HeartbeatTimeoutError(
             f"sbe-oe liveness timeout: no data received for {self._liveness_timeout_s:.3g}s"
         )
         self._terminal_error = err
-        await self.close()
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        self._rx_buf.clear()
+        if writer is not None:
+            abort_writer(writer)
         raise err
 
     async def _send_raw(self, payload: bytes) -> None:
@@ -1430,21 +1443,25 @@ class SbeOeClient:
         if self._reader is None:
             raise SessionError("sbe-oe client is not connected")
         while len(self._rx_buf) < needed:
-            try:
-                if enforce_liveness:
-                    try:
-                        chunk = await asyncio.wait_for(
-                            self._reader.read(needed - len(self._rx_buf)),
-                            timeout=self._liveness_timeout_s,
-                        )
-                    except TimeoutError:
-                        await self._fail_heartbeat_timeout()
-                else:
+            if enforce_liveness:
+                try:
+                    timeout = await compute_read_timeout(
+                        self._last_rx_monotonic + self._liveness_timeout_s
+                    )
+                    async with asyncio.timeout(timeout):
+                        chunk = await self._reader.read(needed - len(self._rx_buf))
+                except TimeoutError:
+                    self._fail_heartbeat_timeout()
+                except OSError as exc:
+                    raise SessionError(f"sbe-oe connection closed: {exc}") from exc
+            else:
+                try:
                     chunk = await self._reader.read(needed - len(self._rx_buf))
-            except OSError as exc:
-                raise SessionError(f"sbe-oe connection closed: {exc}") from exc
+                except OSError as exc:
+                    raise SessionError(f"sbe-oe connection closed: {exc}") from exc
             if not chunk:
                 raise SessionError("sbe-oe connection closed by peer")
+            self._last_rx_monotonic = time.monotonic()
             self._rx_buf.extend(chunk)
 
     async def _read_message(self, *, enforce_liveness: bool) -> SbeOeWireMessage:

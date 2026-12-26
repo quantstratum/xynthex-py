@@ -9,7 +9,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from xynthex._stream import close_writer, drain_writer, write_and_drain, write_frame
+from xynthex._stream import abort_writer, close_writer, drain_writer, write_and_drain, write_frame
 from xynthex.errors import SessionError, XynthexError
 
 
@@ -63,3 +63,29 @@ async def test_write_and_drain_wraps_os_error_in_session_error() -> None:
         await write_and_drain(writer, b"payload", protocol="sbe-md")
     assert isinstance(exc_info.value, XynthexError)
     assert exc_info.value.__cause__ is error
+
+
+def test_abort_writer_aborts_transport_without_wait_closed() -> None:
+    writer = create_autospec(asyncio.StreamWriter, instance=True)
+    transport = create_autospec(asyncio.Transport, instance=True)
+    writer.transport = transport
+    abort_writer(writer)
+    transport.abort.assert_called_once_with()
+    writer.wait_closed.assert_not_called()
+
+
+def test_abort_writer_falls_back_to_close_when_transport_missing() -> None:
+    writer = create_autospec(asyncio.StreamWriter, instance=True)
+    writer.transport = None
+    abort_writer(writer)
+    writer.close.assert_called_once_with()
+    writer.wait_closed.assert_not_called()
+
+
+def test_abort_writer_suppresses_teardown_errors() -> None:
+    writer = create_autospec(asyncio.StreamWriter, instance=True)
+    transport = create_autospec(asyncio.Transport, instance=True)
+    transport.abort.side_effect = RuntimeError("already closed")
+    writer.transport = transport
+    abort_writer(writer)
+    transport.abort.assert_called_once_with()
