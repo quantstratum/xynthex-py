@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,7 @@ from xynthex.errors import ApiError, CodecError, ProtocolError
 from xynthex.types import InstrumentKind
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     from xynthex.rest import (
         JsonDict,
@@ -662,12 +663,15 @@ class RestTrading:
             meta_input = instrument_meta
         else:
             try:
-                meta_input = await self._rest.instrument(instrument)
+                inst_resp = await self._rest.instrument(instrument)
             except ApiError as exc:
                 if exc.status_code == 404:
                     meta_input = None
                 else:
                     raise
+            else:
+                inner = inst_resp.get("instrument")
+                meta_input = inner if isinstance(inner, Mapping) else inst_resp
 
         tickets, skipped = plan_close_position(
             pos_input,
@@ -1090,6 +1094,46 @@ class WsTrading:
         except TimeoutError as exc:
             raise ProtocolError(f"ws timed out waiting for reply to req_id {req_id}") from exc
 
+    async def _await_cancel_ack(
+        self,
+        *,
+        req_id: int,
+        order_id: int,
+    ) -> WsFrame:
+        target_ref = str(req_id)
+        target_order_id = str(order_id)
+
+        async def _loop() -> WsFrame:
+            while True:
+                frame = await self._ws.recv()
+                frame_type = frame.get("type")
+                req_ref = frame.get("reqRef")
+                req_matches = req_ref is not None and str(req_ref) == target_ref
+                if frame_type == "orderDone":
+                    frame_order_id = frame.get("orderId")
+                    order_matches = (
+                        frame_order_id is not None and str(frame_order_id) == target_order_id
+                    )
+                    if req_matches or order_matches:
+                        return frame
+                elif (
+                    isinstance(frame_type, str)
+                    and frame_type in _WS_CANCEL_ORDER_REPLY_TYPES
+                    and req_matches
+                ):
+                    return frame
+                if self._on_unmatched_frame is not None:
+                    self._on_unmatched_frame(frame)
+                else:
+                    self._unmatched_frames.append(frame)
+
+        try:
+            return await asyncio.wait_for(_loop(), timeout=self._reply_timeout)
+        except TimeoutError as exc:
+            raise ProtocolError(
+                f"ws timed out waiting for cancel reply to order_id {order_id} (req_id {req_id})"
+            ) from exc
+
     async def _submit_close_tickets(
         self,
         tickets: Sequence[CloseOrderTicket],
@@ -1212,10 +1256,14 @@ class WsTrading:
                 by="orderId",
                 order_id=order.order_id,
             )
-            reply = await self._await_reply(
-                req_id=req_id,
-                expected_types=_WS_CANCEL_ORDER_REPLY_TYPES,
-            )
+            try:
+                reply = await self._await_cancel_ack(
+                    req_id=req_id,
+                    order_id=order.order_id,
+                )
+            except (ProtocolError, TimeoutError) as exc:
+                failures.append(CancelFailure(order_id=order.order_id, reason=str(exc)))
+                continue
             if reply.get("type") == "orderDone":
                 individual_cancelled.append(order.order_id)
             else:
