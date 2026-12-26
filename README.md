@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.60-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.60)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.61-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.61)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,7 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
-| `0.7.x` | `1.2.60` | `1.2.60` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
+| `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.4.x` | `1.2.12` | `1.2.12` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -54,7 +54,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 - **Unified S1 Reason Codes, Cancel Reasons & Exception Hierarchy**:
   - Complete `ReasonCode` (`IntEnum`) covering all 35 Xynthex S1 reason codes (`0..34`, including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, and `ReasonCode.UNKNOWN_POSITION`) with canonical PascalCase `.wire_name` lookup.
   - Complete `CancelReason` (`IntEnum`, `0..12`, including `CancelReason.EXPIRED` and `CancelReason.PRICE_BAND`).
-  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param` and `detail` fields), `AuthError` (with `status_code`, `message`, and optional `retry_after`), `ProtocolError`, `SessionError`, and `CodecError`.
+  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param`, `detail`, and `retry_after` fields), `AuthError` (with `status_code`, `message`, and optional `retry_after`), `ProtocolError`, `SessionError`, and `CodecError`.
 - **Minimal Runtime Dependencies**:
   - Depends only on `httpx>=0.28.1` and `websockets>=15.0.1`.
   - The FIX 4.4, FIXP, SBE-OE, and SBE-MD wire codecs and async TLS transports are implemented purely with the Python standard library (`asyncio`, `ssl`, `struct`).
@@ -262,29 +262,48 @@ asyncio.run(main())
 
 ### 3. FIX 4.4 Order Entry
 
+Keeping a FIX 4.4 session alive is the application's responsibility: `FixClient` does not send heartbeats automatically. Call `await fix.heartbeat()` at least once every `heartbeat_int` seconds (the `HeartBtInt (108)` negotiated in `logon()`, default `30` s; sending every `heartbeat_int / 2` seconds leaves margin for network delay), and reply to any incoming `FixTestRequest` with `await fix.heartbeat(test_req_id=msg.test_req_id)`. If the session stays quiet past the heartbeat window, the venue closes it.
+
 ```python
 import asyncio
+from contextlib import suppress
 from decimal import Decimal
-from xynthex import FixClient
+from xynthex import FixClient, FixTestRequest
+
+
+async def keep_fix_alive(fix: FixClient, interval_s: float) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        await fix.heartbeat()
 
 
 async def main() -> None:
+    heartbeat_int = 30
     async with FixClient(account_id=42, token="your-api-token") as fix:
-        logon_ack = await fix.logon(heartbeat_int=30, cancel_on_disconnect=True)
+        logon_ack = await fix.logon(heartbeat_int=heartbeat_int, cancel_on_disconnect=True)
         print("logon:", logon_ack.raw.msg_type, "cash_decimals:", logon_ack.cash_decimals)
 
-        await fix.new_order_single(
-            cl_ord_id=1001,
-            symbol="XYZ-USDC",
-            side="1",
-            order_qty=10,
-            ord_type="2",
-            price=Decimal("100.00"),
-            time_in_force="1",
-        )
-        report = await fix.read_parsed_message()
-        print("report:", report)
-        await fix.logout(text="done")
+        interval = (logon_ack.heartbeat_int or heartbeat_int) / 2
+        hb_task = asyncio.create_task(keep_fix_alive(fix, interval))
+        try:
+            await fix.new_order_single(
+                cl_ord_id=1001,
+                symbol="XYZ-USDC",
+                side="1",
+                order_qty=10,
+                ord_type="2",
+                price=Decimal("100.00"),
+                time_in_force="1",
+            )
+            report = await fix.read_parsed_message()
+            if isinstance(report, FixTestRequest):
+                await fix.heartbeat(test_req_id=report.test_req_id)
+            print("report:", report)
+            await fix.logout(text="done")
+        finally:
+            hb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hb_task
 
 
 asyncio.run(main())
@@ -313,9 +332,18 @@ asyncio.run(main())
 
 ### 5. SBE Order Entry (FIXP)
 
+Keeping an SBE Order Entry session alive is the application's responsibility: `SbeOeClient` does not send keepalives automatically. Call `await oe.send_heartbeat()` at least once every `keepalive_interval_ms` milliseconds (default `30_000` ms, returned on `EstablishmentAck.keepalive_interval`; sending every `ack.keepalive_interval / 2_000` seconds leaves margin for network delay). On the default idempotent flow `send_heartbeat()` emits FIXP `Sequence (8)`, and on an unsequenced flow it emits `UnsequencedHeartbeat (10)`. If the session stays quiet past the keepalive window, the venue terminates it with `keepalive interval lapsed`.
+
 ```python
 import asyncio
+from contextlib import suppress
 from xynthex import CodMode, OrdType, SbeOeClient, Side, Tif
+
+
+async def keep_oe_alive(oe: SbeOeClient, interval_s: float) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        await oe.send_heartbeat()
 
 
 async def main() -> None:
@@ -323,22 +351,29 @@ async def main() -> None:
         account_id=42,
         token="your-api-token",
         cod=CodMode.ACCOUNT_DEFAULT,
+        keepalive_interval_ms=30_000,
     ) as oe:
         ack = await oe.connect()
         print("established next_seq_no:", ack.next_seq_no)
 
-        await oe.new_order(
-            cl_ord_id=1001,
-            instrument=1,
-            side=Side.BUY,
-            qty=10,
-            ord_type=OrdType.LIMIT,
-            price=10000,
-            tif=Tif.GTC,
-        )
-        msg = await oe.read_message()
-        print(type(msg).__name__, msg)
-        await oe.terminate(reason="done")
+        hb_task = asyncio.create_task(keep_oe_alive(oe, ack.keepalive_interval / 2_000))
+        try:
+            await oe.new_order(
+                cl_ord_id=1001,
+                instrument=1,
+                side=Side.BUY,
+                qty=10,
+                ord_type=OrdType.LIMIT,
+                price=10000,
+                tif=Tif.GTC,
+            )
+            msg = await oe.read_message()
+            print(type(msg).__name__, msg)
+            await oe.terminate(reason="done")
+        finally:
+            hb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hb_task
 
 
 asyncio.run(main())

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import struct
 from decimal import Decimal
 
 import pytest
 
-from xynthex.errors import CodecError
+from xynthex.errors import CodecError, SessionError, XynthexError
 from xynthex.fix import (
     FixAccountReportStatus,
     FixBusinessMessageReject,
@@ -258,3 +260,50 @@ async def test_fix_mass_cancel_request_validation() -> None:
         await client.mass_cancel_request(cl_ord_id=1, mass_cancel_request_type="9")
     with pytest.raises(CodecError):
         await client.mass_cancel_request(cl_ord_id=2, mass_cancel_request_type="1")
+
+
+async def test_fix_send_on_server_closed_connection_raises_session_error() -> None:
+    handshake_done = asyncio.Event()
+    server_closed = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        frame = await read_fix_frame(reader)
+        msg = decode_fix_message(frame)
+        assert msg.msg_type == "A"
+        ack = encode_fix_message(
+            msg_type="A",
+            seq_num=1,
+            sender_comp_id="XYNTHEX",
+            target_comp_id="ACC7",
+            body_fields=[(98, "0"), (108, "30"), (20017, "6"), (20018, "0.001")],
+        )
+        writer.write(ack)
+        await writer.drain()
+        await handshake_done.wait()
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+        await writer.wait_closed()
+        server_closed.set()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as client,
+    ):
+        await client.logon(heartbeat_int=30)
+        handshake_done.set()
+        await server_closed.wait()
+        await asyncio.sleep(0.05)
+        with pytest.raises(SessionError) as exc_info:
+            await client.heartbeat()
+    assert isinstance(exc_info.value, XynthexError)
+    assert isinstance(exc_info.value.__cause__, OSError)
