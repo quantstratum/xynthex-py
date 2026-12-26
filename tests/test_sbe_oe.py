@@ -8,8 +8,12 @@ import socket
 import struct
 import time
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    import ssl
 
 from xynthex import HeartbeatTimeoutError
 from xynthex.errors import SessionError, XynthexError
@@ -694,7 +698,10 @@ async def test_sbe_oe_quiet_healthy_session_with_heartbeats_stays_open() -> None
         await oe.send_heartbeat()
 
 
-async def test_sbe_oe_application_read_pause_longer_than_liveness_timeout_stays_alive() -> None:
+async def test_sbe_oe_application_read_pause_longer_than_liveness_timeout_stays_alive(
+    tls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ctx, client_ctx = tls_contexts
     order_received = asyncio.Event()
     received_cl_ord_ids: list[int] = []
 
@@ -737,7 +744,7 @@ async def test_sbe_oe_application_read_pause_longer_than_liveness_timeout_stays_
             writer.close()
             await writer.wait_closed()
 
-    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0, ssl=server_ctx)
     port = server.sockets[0].getsockname()[1]
     async with (
         server,
@@ -746,7 +753,7 @@ async def test_sbe_oe_application_read_pause_longer_than_liveness_timeout_stays_
             token="oe-token",
             host="127.0.0.1",
             port=port,
-            ssl_context=False,
+            ssl_context=client_ctx,
             liveness_timeout_s=0.10,
         ) as oe,
     ):
@@ -769,7 +776,7 @@ async def test_sbe_oe_application_read_pause_longer_than_liveness_timeout_stays_
     assert received_cl_ord_ids == [77]
 
 
-async def test_sbe_oe_silent_server_after_pause_times_out_from_read_start() -> None:
+async def test_sbe_oe_silent_server_after_pause_times_out_immediately() -> None:
     keep_open = asyncio.Event()
 
     async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
@@ -821,7 +828,7 @@ async def test_sbe_oe_silent_server_after_pause_times_out_from_read_start() -> N
                 with pytest.raises(HeartbeatTimeoutError):
                     await oe.read_message()
                 elapsed = time.monotonic() - start
-                assert 0.09 <= elapsed < 1.0
+                assert elapsed < 0.5
 
                 with pytest.raises(HeartbeatTimeoutError):
                     await oe.new_order(
@@ -837,5 +844,154 @@ async def test_sbe_oe_silent_server_after_pause_times_out_from_read_start() -> N
                     await oe.send_heartbeat()
                 with pytest.raises(HeartbeatTimeoutError):
                     await oe.read_message()
+        finally:
+            keep_open.set()
+
+
+async def test_sbe_oe_tls_silent_cut_raises_heartbeat_timeout_immediately(
+    tls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ctx, client_ctx = tls_contexts
+    keep_open = asyncio.Event()
+
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            writer.write(
+                encode_sofh(
+                    encode_fixp(
+                        EstablishmentAck(est.session_id, est.timestamp, 5000, est.next_seq_no)
+                    )
+                )
+            )
+            await writer.drain()
+            # Stop reading so TLS close_notify from the client is never answered.
+            assert isinstance(writer.transport, asyncio.ReadTransport)
+            writer.transport.pause_reading()
+            await keep_open.wait()
+        finally:
+            writer.transport.abort()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0, ssl=server_ctx)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeOeClient(
+                account_id=42,
+                token="oe-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=client_ctx,
+                liveness_timeout_s=0.15,
+            ) as oe:
+                await oe.connect()
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError) as read_exc:
+                    await oe.read_message()
+                elapsed = time.monotonic() - start
+                assert type(read_exc.value) is HeartbeatTimeoutError
+                assert elapsed < 1.0
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.send_heartbeat()
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.new_order(
+                        cl_ord_id=1,
+                        instrument=1,
+                        side=Side.BUY,
+                        qty=1,
+                        ord_type=OrdType.LIMIT,
+                        price=10_000,
+                        tif=Tif.GTC,
+                    )
+        finally:
+            keep_open.set()
+
+
+async def test_sbe_oe_tls_repeated_cancelled_reads_detect_silent_cut(
+    tls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ctx, client_ctx = tls_contexts
+    keep_open = asyncio.Event()
+
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            writer.write(
+                encode_sofh(
+                    encode_fixp(
+                        EstablishmentAck(est.session_id, est.timestamp, 5000, est.next_seq_no)
+                    )
+                )
+            )
+            await writer.drain()
+            assert isinstance(writer.transport, asyncio.ReadTransport)
+            writer.transport.pause_reading()
+            await keep_open.wait()
+        finally:
+            writer.transport.abort()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0, ssl=server_ctx)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeOeClient(
+                account_id=42,
+                token="oe-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=client_ctx,
+                liveness_timeout_s=0.15,
+            ) as oe:
+                await oe.connect()
+
+                start = time.monotonic()
+                caller_timeouts = 0
+                caught: HeartbeatTimeoutError | None = None
+                for _ in range(10):
+                    try:
+                        await asyncio.wait_for(oe.read_message(), timeout=0.04)
+                    except HeartbeatTimeoutError as exc:
+                        caught = exc
+                        break
+                    except TimeoutError:
+                        caller_timeouts += 1
+                elapsed = time.monotonic() - start
+                assert caught is not None
+                assert type(caught) is HeartbeatTimeoutError
+                assert caller_timeouts >= 1
+                assert elapsed < 1.0
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await oe.send_heartbeat()
         finally:
             keep_open.set()

@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 import ssl
 import struct
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn, Self
 
-from xynthex._stream import close_writer, write_and_drain
+from xynthex._stream import abort_writer, close_writer, compute_read_timeout, write_and_drain
 from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
@@ -976,6 +977,7 @@ class SbeMdClient:
             else liveness_timeout_s
         )
         self._terminal_error: HeartbeatTimeoutError | None = None
+        self._last_rx_monotonic: float = time.monotonic()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._rx_buf: bytearray = bytearray()
@@ -999,6 +1001,7 @@ class SbeMdClient:
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
             timeout=self._connect_timeout,
         )
+        self._last_rx_monotonic = time.monotonic()
         await self.send_message(MdLogon(token=self._token))
         reply = await asyncio.wait_for(
             self._read_message(enforce_liveness=False),
@@ -1032,12 +1035,17 @@ class SbeMdClient:
         if writer is not None:
             await close_writer(writer)
 
-    async def _fail_heartbeat_timeout(self) -> NoReturn:
+    def _fail_heartbeat_timeout(self) -> NoReturn:
         err = HeartbeatTimeoutError(
             f"sbe-md liveness timeout: no data received for {self._liveness_timeout_s:.3g}s"
         )
         self._terminal_error = err
-        await self.close()
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        self._rx_buf.clear()
+        if writer is not None:
+            abort_writer(writer)
         raise err
 
     async def send_message(self, msg: SbeMdMessage) -> None:
@@ -1078,21 +1086,25 @@ class SbeMdClient:
         if self._reader is None:
             raise SessionError("sbe-md client is not connected")
         while len(self._rx_buf) < needed:
-            try:
-                if enforce_liveness:
-                    try:
-                        chunk = await asyncio.wait_for(
-                            self._reader.read(needed - len(self._rx_buf)),
-                            timeout=self._liveness_timeout_s,
-                        )
-                    except TimeoutError:
-                        await self._fail_heartbeat_timeout()
-                else:
+            if enforce_liveness:
+                try:
+                    timeout = await compute_read_timeout(
+                        self._last_rx_monotonic + self._liveness_timeout_s
+                    )
+                    async with asyncio.timeout(timeout):
+                        chunk = await self._reader.read(needed - len(self._rx_buf))
+                except TimeoutError:
+                    self._fail_heartbeat_timeout()
+                except OSError as exc:
+                    raise SessionError(f"sbe-md connection closed: {exc}") from exc
+            else:
+                try:
                     chunk = await self._reader.read(needed - len(self._rx_buf))
-            except OSError as exc:
-                raise SessionError(f"sbe-md connection closed: {exc}") from exc
+                except OSError as exc:
+                    raise SessionError(f"sbe-md connection closed: {exc}") from exc
             if not chunk:
                 raise SessionError("sbe-md connection closed by peer")
+            self._last_rx_monotonic = time.monotonic()
             self._rx_buf.extend(chunk)
 
     async def _read_message(self, *, enforce_liveness: bool) -> SbeMdMessage:
