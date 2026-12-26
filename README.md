@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.61-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.61)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.62-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.62)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,7 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
-| `0.8.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths + Phase 2 composite actions) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
+| `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 12 auth paths + Phase 2 composite actions) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |

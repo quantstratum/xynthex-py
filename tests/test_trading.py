@@ -312,11 +312,13 @@ async def test_rest_close_position_and_close_all_omit_tif_on_market_orders() -> 
             return httpx.Response(
                 200,
                 json={
-                    "instrument": 1,
-                    "symbol": "XYZ-PERP",
-                    "kind": "Perpetual",
-                    "minQty": "1",
-                    "maxQty": "10",
+                    "instrument": {
+                        "instrument": 1,
+                        "symbol": "XYZ-PERP",
+                        "kind": "Perpetual",
+                        "minQty": "1",
+                        "maxQty": "10",
+                    }
                 },
             )
         if request.method == "POST" and request.url.path == "/api/v1/orders":
@@ -362,6 +364,63 @@ async def test_rest_close_position_and_close_all_omit_tif_on_market_orders() -> 
         assert len(all_res.failures) == 1
         assert all_res.failures[0].ticket.instrument == 3
         assert all_res.failures[0].reason == "NoOppositePrice"
+
+
+async def test_rest_close_position_unwraps_openapi_instrument_envelope() -> None:
+    posted_orders: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/positions":
+            return httpx.Response(
+                200,
+                json={
+                    "seq": "1",
+                    "t": "100",
+                    "positions": [{"positionId": "60", "instrument": 6, "lots": "12"}],
+                    "next": None,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/instruments/6":
+            return httpx.Response(
+                200,
+                json={
+                    "instrument": {
+                        "instrument": 6,
+                        "symbol": "XYZ-PERP",
+                        "kind": "perpetual",
+                        "minQty": "1",
+                        "maxQty": "100",
+                    }
+                },
+            )
+        if request.method == "POST" and request.url.path == "/api/v1/orders":
+            body: dict[str, Any] = json.loads(request.content.decode("utf-8"))
+            posted_orders.append(body)
+            return httpx.Response(
+                200,
+                json={"outcome": "accepted", "clOrdId": body["clOrdId"], "reports": []},
+            )
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as rest:
+        trading = RestTrading(rest, start_cl_ord_id=200)
+        res = await trading.close_position(6)
+
+    assert res.skipped is None
+    assert res.failures == ()
+    assert len(res.sent) == 1
+    assert res.sent[0].ticket == CloseOrderTicket(
+        instrument=6,
+        side="sell",
+        qty=12,
+        reduce_only=True,
+    )
+    assert len(posted_orders) == 1
+    assert posted_orders[0]["instrument"] == 6
+    assert posted_orders[0]["side"] == "sell"
+    assert posted_orders[0]["qty"] == "12"
+    assert posted_orders[0]["ordType"] == "market"
+    assert posted_orders[0]["reduceOnly"] is True
 
 
 async def test_rest_cancel_all_orders_multi_session_and_partial_failure() -> None:
@@ -910,3 +969,82 @@ async def test_ws_reply_timeout_raises_protocol_error() -> None:
             await trading.close_position(PositionInfo(instrument=1, lots=5), perp)
 
     await _run_ws_test(silent_server, client_fn, reply_timeout=0.1)
+
+
+async def test_ws_cancel_all_orders_other_session_order_done_without_req_ref() -> None:
+    received: list[dict[str, Any]] = []
+
+    async def server_handler(websocket: websockets.ServerConnection) -> None:
+        await websocket.recv()
+        await websocket.send(json.dumps({"type": "welcome", "protocol": 1}))
+        async for raw in websocket:
+            frame: dict[str, Any] = json.loads(raw)
+            received.append(frame)
+            if frame["type"] == "cancelOrder":
+                if frame["orderId"] == "201":
+                    # Emit an unrelated orderDone first to verify orderId matching.
+                    await websocket.send(
+                        json.dumps({"type": "orderDone", "orderId": "999", "status": "cancelled"})
+                    )
+                # Orders belonging to another session produce orderDone without reqRef.
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "type": "orderDone",
+                            "orderId": frame["orderId"],
+                            "status": "cancelled",
+                        }
+                    )
+                )
+
+    async def client_fn(trading: WsTrading) -> None:
+        orders = [
+            OpenOrderInfo(order_id=201, session=9, instrument=1),
+            OpenOrderInfo(order_id=202, session=9, instrument=1),
+        ]
+        res = await trading.cancel_all_orders(orders, own_session_id=7)
+        assert res.mass_cancelled_count == 0
+        assert res.own_session_orders == ()
+        assert res.individual_cancelled == (201, 202)
+        assert res.failures == ()
+        unmatched = trading.drain_unmatched_frames()
+        assert len(unmatched) == 1
+        assert unmatched[0]["orderId"] == "999"
+
+    await _run_ws_test(server_handler, client_fn, reply_timeout=1.0)
+    assert [f["orderId"] for f in received] == ["201", "202"]
+
+
+async def test_ws_cancel_all_orders_timeout_records_failure_and_continues() -> None:
+    received: list[dict[str, Any]] = []
+
+    async def server_handler(websocket: websockets.ServerConnection) -> None:
+        await websocket.recv()
+        await websocket.send(json.dumps({"type": "welcome", "protocol": 1}))
+        async for raw in websocket:
+            frame: dict[str, Any] = json.loads(raw)
+            received.append(frame)
+            if frame["type"] == "cancelOrder" and frame["orderId"] == "202":
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "type": "orderDone",
+                            "orderId": "202",
+                            "status": "cancelled",
+                        }
+                    )
+                )
+
+    async def client_fn(trading: WsTrading) -> None:
+        orders = [
+            OpenOrderInfo(order_id=201, session=9, instrument=1),
+            OpenOrderInfo(order_id=202, session=9, instrument=1),
+        ]
+        res = await trading.cancel_all_orders(orders, own_session_id=7)
+        assert res.individual_cancelled == (202,)
+        assert len(res.failures) == 1
+        assert res.failures[0].order_id == 201
+        assert "timed out" in res.failures[0].reason
+
+    await _run_ws_test(server_handler, client_fn, reply_timeout=0.1)
+    assert [f["orderId"] for f in received] == ["201", "202"]

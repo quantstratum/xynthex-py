@@ -23,7 +23,9 @@ from xynthex.sbe.codec import (
 from xynthex.sbe.fixp import (
     Establish,
     EstablishmentAck,
+    EstablishmentReject,
     Negotiate,
+    NegotiationReject,
     NegotiationResponse,
     Sequence,
     Terminate,
@@ -456,3 +458,100 @@ async def test_sbe_oe_send_on_server_closed_connection_raises_session_error() ->
             await oe.send_heartbeat()
     assert isinstance(exc_info.value, XynthexError)
     assert isinstance(exc_info.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize(
+    ("step", "code", "reason", "expected_substrings"),
+    [
+        pytest.param(
+            "negotiate",
+            0,
+            "",
+            ("Negotiate", "Credentials", "code 0"),
+            id="negotiate_credentials",
+        ),
+        pytest.param(
+            "establish",
+            0,
+            "",
+            ("Establish", "Unnegotiated", "code 0"),
+            id="establish_unnegotiated",
+        ),
+        pytest.param(
+            "negotiate",
+            99,
+            "custom detail",
+            ("Negotiate", "code 99", "custom detail"),
+            id="negotiate_unknown_code",
+        ),
+        pytest.param(
+            "establish",
+            77,
+            "",
+            ("Establish", "code 77"),
+            id="establish_unknown_code",
+        ),
+    ],
+)
+async def test_sbe_oe_handshake_reject_errors_name_step_and_code(
+    step: str,
+    code: int,
+    reason: str,
+    expected_substrings: tuple[str, ...],
+) -> None:
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            if step == "negotiate":
+                writer.write(
+                    encode_sofh(
+                        encode_fixp(NegotiationReject(neg.session_id, neg.timestamp, code, reason))
+                    )
+                )
+                await writer.drain()
+                return
+
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            writer.write(
+                encode_sofh(
+                    encode_fixp(EstablishmentReject(est.session_id, est.timestamp, code, reason))
+                )
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeOeClient(
+            account_id=42,
+            token="bad-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as oe,
+    ):
+        with pytest.raises(SessionError) as exc_info:
+            await oe.connect()
+
+    msg = str(exc_info.value)
+    assert exc_info.value.code == code
+    assert exc_info.value.reason == reason
+    for expected in expected_substrings:
+        assert expected in msg

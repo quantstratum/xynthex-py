@@ -100,6 +100,30 @@ TEMPLATE_MASS_CANCEL_REPORT: int = 130
 _S_RPT_HDR = struct.Struct("<QQIQIB")  # 33 bytes
 _S_ORD_PART = struct.Struct("<QQIBQ")  # 29 bytes (offsets 33..61)
 
+_NEGOTIATION_REJECT_CODES: dict[int, str] = {
+    0: "Credentials",
+    1: "FlowTypeNotSupported",
+    2: "DuplicateId",
+    3: "Unspecified",
+}
+
+_ESTABLISHMENT_REJECT_CODES: dict[int, str] = {
+    0: "Unnegotiated",
+    1: "AlreadyEstablished",
+    2: "SessionBlocked",
+    3: "KeepaliveInterval",
+    4: "Credentials",
+    5: "Unspecified",
+}
+
+
+def _format_fixp_reject(step: str, codes: dict[int, str], code: int, reason: str) -> str:
+    name = codes.get(code)
+    code_desc = f"{name}, code {code}" if name is not None else f"code {code}"
+    if reason:
+        return f"fixp {step} rejected ({code_desc}): {reason}"
+    return f"fixp {step} rejected ({code_desc})"
+
 
 @dataclass(frozen=True, slots=True)
 class ReportHeader:
@@ -1135,7 +1159,12 @@ class SbeOeClient:
         if isinstance(neg_reply, NegotiationReject):
             await self.close()
             raise SessionError(
-                f"fixp negotiation rejected ({neg_reply.code}): {neg_reply.reason}",
+                _format_fixp_reject(
+                    "Negotiate",
+                    _NEGOTIATION_REJECT_CODES,
+                    neg_reply.code,
+                    neg_reply.reason,
+                ),
                 code=neg_reply.code,
                 reason=neg_reply.reason,
             )
@@ -1158,7 +1187,12 @@ class SbeOeClient:
         if isinstance(est_reply, EstablishmentReject):
             await self.close()
             raise SessionError(
-                f"fixp establishment rejected ({est_reply.code}): {est_reply.reason}",
+                _format_fixp_reject(
+                    "Establish",
+                    _ESTABLISHMENT_REJECT_CODES,
+                    est_reply.code,
+                    est_reply.reason,
+                ),
                 code=est_reply.code,
                 reason=est_reply.reason,
             )
