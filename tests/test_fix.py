@@ -457,3 +457,132 @@ async def test_fix_negotiated_liveness_timeout_is_3x_heartbeat() -> None:
         assert client.liveness_timeout_s == pytest.approx(90.0)
         await client.logon(heartbeat_int=30)
         assert client.liveness_timeout_s == pytest.approx(36.0)
+
+
+async def test_fix_application_read_pause_longer_than_liveness_timeout_stays_alive() -> None:
+    order_received = asyncio.Event()
+    received_cl_ord_id: list[str | None] = []
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            frame = await read_fix_frame(reader)
+            msg = decode_fix_message(frame)
+            assert msg.msg_type == "A"
+            ack = encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "12"), (20017, "6"), (20018, "0.001")],
+            )
+            writer.write(ack)
+            await writer.drain()
+
+            for seq in range(2, 7):
+                await asyncio.sleep(0.04)
+                hb = encode_fix_message(
+                    msg_type="0",
+                    seq_num=seq,
+                    sender_comp_id="XYNTHEX",
+                    target_comp_id="ACC7",
+                )
+                writer.write(hb)
+                await writer.drain()
+
+            order_frame = await read_fix_frame(reader)
+            order_msg = decode_fix_message(order_frame)
+            assert order_msg.msg_type == "D"
+            received_cl_ord_id.append(order_msg.get(11))
+            order_received.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+            liveness_timeout_s=0.10,
+        ) as client,
+    ):
+        await client.logon(heartbeat_int=12)
+        # Pause reading longer than liveness_timeout_s while server heartbeats arrive.
+        await asyncio.sleep(0.22)
+        for _ in range(5):
+            msg = await client.read_parsed_message()
+            assert isinstance(msg, FixHeartbeat)
+        await client.new_order_single(
+            cl_ord_id=42,
+            symbol="XYZ-USDC",
+            side="1",
+            order_qty=5,
+            ord_type="2",
+            price=Decimal("100.00"),
+            time_in_force="1",
+        )
+        await asyncio.wait_for(order_received.wait(), timeout=1.0)
+    assert received_cl_ord_id == ["42"]
+
+
+async def test_fix_silent_server_after_pause_times_out_from_read_start() -> None:
+    keep_open = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            frame = await read_fix_frame(reader)
+            msg = decode_fix_message(frame)
+            assert msg.msg_type == "A"
+            ack = encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "30"), (20017, "6"), (20018, "0.001")],
+            )
+            writer.write(ack)
+            await writer.drain()
+            await keep_open.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with FixClient(
+                account_id=7,
+                token="my-token",
+                host="127.0.0.1",
+                port=port,
+                ssl_context=False,
+                liveness_timeout_s=0.12,
+            ) as client:
+                await client.logon(heartbeat_int=30)
+                await asyncio.sleep(0.18)
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError):
+                    await client.read_parsed_message()
+                elapsed = time.monotonic() - start
+                assert 0.09 <= elapsed < 1.0
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await client.new_order_single(
+                        cl_ord_id=43,
+                        symbol="XYZ-USDC",
+                        side="1",
+                        order_qty=1,
+                        ord_type="2",
+                        price=Decimal("100"),
+                    )
+                with pytest.raises(HeartbeatTimeoutError):
+                    await client.heartbeat()
+        finally:
+            keep_open.set()
