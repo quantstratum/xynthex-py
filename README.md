@@ -228,7 +228,9 @@ Set your API token (and numeric `account_id` for FIX 4.4 and SBE-OE) from [xynth
 
 ### 1. Composite Trading Actions (`RestTrading` & `WsTrading`)
 
-Run directly against `https://xynthex.quantstratum.com` using a temporary guest account that is always cleaned up in `finally`:
+Run directly against `https://xynthex.quantstratum.com` using a temporary guest account that is always cleaned up in `finally`.
+
+Note on new accounts and run changes: during the first ~1 s of a new account or ~3 s after a run change, read endpoints such as `GET /api/v1/positions` can return HTTP `503` with reason `IngressFull:hub` while the account view initializes. `RestTrading` automatically retries its read calls (`positions`, `instruments`, `instrument`, `orders`, `session`) on `503` `IngressFull*` responses with growing exponential backoff (configurable via `read_retry_timeout=5.0`, `read_retry_initial_delay=0.2`, and `read_retry_max_delay=1.0`). Order, trigger, and cancel writes are never retried; if the timeout is reached on a read, the original `ApiError` (`status_code=503`, `reason`) is raised.
 
 ```python
 import asyncio
