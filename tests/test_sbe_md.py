@@ -391,3 +391,100 @@ async def test_sbe_md_quiet_healthy_session_with_heartbeats_stays_open() -> None
             msg = await md.read_message()
             assert msg == Heartbeat(feed_seq=seq, release_t=seq)
         await md.subscribe(request_id=1, scope=MdScope.ALL)
+
+
+async def test_sbe_md_application_read_pause_longer_than_liveness_timeout_stays_alive() -> None:
+    sub_received = asyncio.Event()
+    received_req_ids: list[int] = []
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+
+            for seq in range(1, 6):
+                await asyncio.sleep(0.04)
+                writer.write(encode_md_frame(encode_md(Heartbeat(feed_seq=seq, release_t=seq))))
+                await writer.drain()
+
+            prefix2 = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            sub = decode_md(await reader.readexactly(decode_md_length(prefix2)))
+            assert isinstance(sub, Subscribe)
+            received_req_ids.append(sub.request_id)
+            sub_received.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(
+            token="md-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+            liveness_timeout_s=0.10,
+        ) as md,
+    ):
+        await md.connect()
+        # Pause reading longer than liveness_timeout_s while server heartbeats arrive.
+        await asyncio.sleep(0.22)
+        for seq in range(1, 6):
+            msg = await md.read_message()
+            assert msg == Heartbeat(feed_seq=seq, release_t=seq)
+        await md.subscribe(request_id=9, scope=MdScope.ALL)
+        await asyncio.wait_for(sub_received.wait(), timeout=1.0)
+    assert received_req_ids == [9]
+
+
+async def test_sbe_md_silent_server_after_pause_times_out_from_read_start() -> None:
+    keep_open = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 40, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+            await keep_open.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        try:
+            async with SbeMdClient(
+                token="md-token", host="127.0.0.1", port=port, ssl_context=False
+            ) as md:
+                await md.connect()
+                assert md.liveness_timeout_s == pytest.approx(0.12)
+                await asyncio.sleep(0.18)
+
+                start = time.monotonic()
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.read_message()
+                elapsed = time.monotonic() - start
+                assert 0.09 <= elapsed < 1.0
+
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.subscribe(request_id=1, scope=MdScope.ALL)
+                with pytest.raises(HeartbeatTimeoutError):
+                    await md.read_message()
+        finally:
+            keep_open.set()

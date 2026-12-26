@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import ssl
-import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -435,11 +434,44 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
     return msg
 
 
-async def read_fix_frame(reader: asyncio.StreamReader) -> bytes:
+async def _read_until_soh(
+    reader: asyncio.StreamReader,
+    *,
+    read_timeout: float | None,
+) -> bytes:
+    if read_timeout is None:
+        return await reader.readuntil(SOH)
+    return await asyncio.wait_for(reader.readuntil(SOH), timeout=read_timeout)
+
+
+async def _read_exact_chunks(
+    reader: asyncio.StreamReader,
+    n: int,
+    *,
+    read_timeout: float | None,
+) -> bytes:
+    if read_timeout is None:
+        return await reader.readexactly(n)
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = await asyncio.wait_for(reader.read(n - len(buf)), timeout=read_timeout)
+        if not chunk:
+            raise asyncio.IncompleteReadError(bytes(buf), n)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+async def read_fix_frame(
+    reader: asyncio.StreamReader,
+    *,
+    read_timeout: float | None = None,
+) -> bytes:
     """Read exactly one framed FIX 4.4 message from an ``asyncio.StreamReader``."""
     try:
-        begin_field = await reader.readuntil(SOH)
-        len_field = await reader.readuntil(SOH)
+        begin_field = await _read_until_soh(reader, read_timeout=read_timeout)
+        len_field = await _read_until_soh(reader, read_timeout=read_timeout)
+    except TimeoutError:
+        raise
     except (asyncio.IncompleteReadError, OSError) as exc:
         raise SessionError("fix connection closed by peer") from exc
     if not begin_field.startswith(b"8=") or not len_field.startswith(b"9="):
@@ -451,8 +483,10 @@ async def read_fix_frame(reader: asyncio.StreamReader) -> bytes:
     if body_len < 0:
         raise CodecError(f"negative fix BodyLength: {body_len}")
     try:
-        body = await reader.readexactly(body_len)
-        trailer = await reader.readuntil(SOH)
+        body = await _read_exact_chunks(reader, body_len, read_timeout=read_timeout)
+        trailer = await _read_until_soh(reader, read_timeout=read_timeout)
+    except TimeoutError:
+        raise
     except (asyncio.IncompleteReadError, OSError) as exc:
         raise SessionError("fix connection closed mid-message") from exc
     return begin_field + len_field + body + trailer
@@ -492,7 +526,6 @@ class FixClient:
             if liveness_timeout_s is None
             else liveness_timeout_s
         )
-        self._last_rx_monotonic: float | None = None
         self._terminal_error: HeartbeatTimeoutError | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -526,21 +559,14 @@ class FixClient:
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
             timeout=self._connect_timeout,
         )
-        self._last_rx_monotonic = time.monotonic()
 
     async def close(self) -> None:
         """Close the underlying TLS TCP connection."""
         writer = self._writer
         self._reader = None
         self._writer = None
-        self._last_rx_monotonic = None
         if writer is not None:
             await close_writer(writer)
-
-    def _remaining_liveness_timeout(self) -> float:
-        if self._last_rx_monotonic is None:
-            return self._liveness_timeout_s
-        return max(0.0, (self._last_rx_monotonic + self._liveness_timeout_s) - time.monotonic())
 
     async def _fail_heartbeat_timeout(self) -> NoReturn:
         err = HeartbeatTimeoutError(
@@ -611,7 +637,6 @@ class FixClient:
                 if self._liveness_timeout_override is not None
                 else _LIVENESS_MULTIPLIER * hb_s
             )
-            self._last_rx_monotonic = time.monotonic()
             return reply
         if isinstance(reply, FixLogout):
             await self.close()
@@ -823,14 +848,15 @@ class FixClient:
         if self._reader is None:
             raise SessionError("fix client is not connected")
         if enforce_liveness:
-            remaining = self._remaining_liveness_timeout()
             try:
-                raw = await asyncio.wait_for(read_fix_frame(self._reader), timeout=remaining)
+                raw = await read_fix_frame(
+                    self._reader,
+                    read_timeout=self._liveness_timeout_s,
+                )
             except TimeoutError:
                 await self._fail_heartbeat_timeout()
         else:
             raw = await read_fix_frame(self._reader)
-        self._last_rx_monotonic = time.monotonic()
         return decode_fix_message(raw)
 
     async def read_message(self) -> FixMessage:

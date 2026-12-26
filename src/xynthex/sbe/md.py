@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import ssl
 import struct
-import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn, Self
 
@@ -976,7 +975,6 @@ class SbeMdClient:
             if liveness_timeout_s is None
             else liveness_timeout_s
         )
-        self._last_rx_monotonic: float | None = None
         self._terminal_error: HeartbeatTimeoutError | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -1015,7 +1013,6 @@ class SbeMdClient:
                 if self._liveness_timeout_override is not None
                 else _LIVENESS_MULTIPLIER * hb_s
             )
-            self._last_rx_monotonic = time.monotonic()
             return reply
         if isinstance(reply, MdLogonReject):
             await self.close()
@@ -1031,15 +1028,9 @@ class SbeMdClient:
         writer = self._writer
         self._reader = None
         self._writer = None
-        self._last_rx_monotonic = None
         self._rx_buf.clear()
         if writer is not None:
             await close_writer(writer)
-
-    def _remaining_liveness_timeout(self) -> float:
-        if self._last_rx_monotonic is None:
-            return self._liveness_timeout_s
-        return max(0.0, (self._last_rx_monotonic + self._liveness_timeout_s) - time.monotonic())
 
     async def _fail_heartbeat_timeout(self) -> NoReturn:
         err = HeartbeatTimeoutError(
@@ -1089,11 +1080,10 @@ class SbeMdClient:
         while len(self._rx_buf) < needed:
             try:
                 if enforce_liveness:
-                    remaining = self._remaining_liveness_timeout()
                     try:
                         chunk = await asyncio.wait_for(
                             self._reader.read(needed - len(self._rx_buf)),
-                            timeout=remaining,
+                            timeout=self._liveness_timeout_s,
                         )
                     except TimeoutError:
                         await self._fail_heartbeat_timeout()
@@ -1103,7 +1093,6 @@ class SbeMdClient:
                 raise SessionError(f"sbe-md connection closed: {exc}") from exc
             if not chunk:
                 raise SessionError("sbe-md connection closed by peer")
-            self._last_rx_monotonic = time.monotonic()
             self._rx_buf.extend(chunk)
 
     async def _read_message(self, *, enforce_liveness: bool) -> SbeMdMessage:
