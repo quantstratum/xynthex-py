@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
+import pytest
+
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
     decode_md_length,
@@ -193,3 +195,64 @@ async def test_sbe_md_client_loopback_handshake_and_subscribe() -> None:
         await md.subscribe(request_id=9, scope=MdScope.INSTRUMENTS, instruments=[1, 2])
         reply = await md.read_message()
         assert reply == SubscribeAck(request_id=9)
+
+
+@pytest.mark.parametrize(
+    "split_at",
+    [
+        pytest.param(2, id="mid_header"),
+        pytest.param(MD_LENGTH_PREFIX_LEN + 12, id="mid_payload"),
+    ],
+)
+async def test_sbe_md_client_read_timeout_preserves_partial_frame(split_at: int) -> None:
+    first = Trade(
+        feed_seq=101,
+        release_t=1_000_000,
+        instrument=7,
+        inst_seq=42,
+        event_t=999_999,
+        trade_id=5001,
+        price=123_456,
+        qty=25,
+        taker_side=1,
+    )
+    second = Heartbeat(feed_seq=102, release_t=2_000_000)
+    frame1 = encode_md_frame(encode_md(first))
+    frame2 = encode_md_frame(encode_md(second))
+    send_rest = asyncio.Event()
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+
+            writer.write(frame1[:split_at])
+            await writer.drain()
+            await send_rest.wait()
+            writer.write(frame1[split_at:] + frame2)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(token="md-token", host="127.0.0.1", port=port, ssl_context=False) as md,
+    ):
+        await md.connect()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(md.read_message(), timeout=0.05)
+        send_rest.set()
+        msg1 = await asyncio.wait_for(md.read_message(), timeout=1.0)
+        msg2 = await asyncio.wait_for(md.read_message(), timeout=1.0)
+        assert msg1 == first
+        assert msg2 == second
