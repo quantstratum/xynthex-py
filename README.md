@@ -147,7 +147,7 @@ async def main() -> None:
         instruments = await client.instruments(status="active")
         first_id = int(instruments["instruments"][0]["instrument"])
         book = await client.book(first_id)
-        print(config.fix_endpoint, status["phase"], len(book["book"]["bids"]))
+        print(config.fix_endpoint, status["phase"], len(book["book"]["levels"]))
 
 
 asyncio.run(main())

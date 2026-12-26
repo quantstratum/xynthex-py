@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
+from xynthex._stream import close_writer
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     SBE_HEADER_LEN,
@@ -39,6 +40,7 @@ from xynthex.sbe.fixp import (
     Negotiate,
     NegotiationReject,
     NegotiationResponse,
+    Sequence,
     Terminate,
     UnsequencedHeartbeat,
     decode_fixp,
@@ -1175,24 +1177,37 @@ class SbeOeClient:
         self._reader = None
         self._writer = None
         if writer is not None:
-            writer.close()
-            await writer.wait_closed()
+            await close_writer(writer)
 
     async def _send_raw(self, payload: bytes) -> None:
+        writer = self._write_raw(payload)
+        await writer.drain()
+
+    def _write_raw(self, payload: bytes) -> asyncio.StreamWriter:
         if self._writer is None:
             raise SessionError("sbe-oe client is not connected")
         self._writer.write(encode_sofh(payload))
-        await self._writer.drain()
+        return self._writer
 
     async def send_heartbeat(self) -> None:
-        """Send FIXP ``UnsequencedHeartbeat (10)``."""
-        await self._send_raw(encode_fixp(UnsequencedHeartbeat()))
+        """Keep the session alive while it sends nothing else.
+
+        Sends FIXP ``Sequence (8)`` with the next sequence number on an idempotent
+        flow (the default), and ``UnsequencedHeartbeat (10)`` on an unsequenced one.
+        The venue ends a sequenced session that sends the unsequenced heartbeat.
+        """
+        if self._client_flow == FixpFlow.UNSEQUENCED:
+            await self._send_raw(encode_fixp(UnsequencedHeartbeat()))
+        else:
+            await self._send_raw(encode_fixp(Sequence(next_seq_no=self._next_seq_no)))
 
     async def send_app_message(self, msg: SbeOeMessage) -> int:
         """Encode and send an SBE-OE application message, returning its FIXP sequence number."""
         seq = self._next_seq_no
-        await self._send_raw(encode_oe(msg))
+        writer = self._write_raw(encode_oe(msg))
+        # Counted before the wait: a heartbeat sent meanwhile names the next number.
         self._next_seq_no += 1
+        await writer.drain()
         return seq
 
     async def new_order(

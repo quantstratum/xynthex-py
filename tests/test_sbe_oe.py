@@ -21,6 +21,7 @@ from xynthex.sbe.fixp import (
     EstablishmentAck,
     Negotiate,
     NegotiationResponse,
+    Sequence,
     Terminate,
     encode_fixp,
 )
@@ -261,6 +262,8 @@ async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
             )
             await writer.drain()
 
+            assert await read_sofh_msg(reader) == Sequence(next_seq_no=3)
+
             term = await read_sofh_msg(reader)
             assert isinstance(term, Terminate)
         finally:
@@ -306,4 +309,7 @@ async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
         mc_rpt = await oe.read_message()
         assert isinstance(mc_rpt, MassCancelReport)
         assert mc_rpt.orders == 1
+        # On the default idempotent flow the keepalive is Sequence (8), not template 10.
+        await oe.send_heartbeat()
+        assert oe.next_seq_no == 3
         await oe.terminate(code=0, reason="done")

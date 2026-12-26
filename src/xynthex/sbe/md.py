@@ -9,6 +9,7 @@ import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
+from xynthex._stream import close_writer
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
@@ -997,8 +998,7 @@ class SbeMdClient:
         self._reader = None
         self._writer = None
         if writer is not None:
-            writer.close()
-            await writer.wait_closed()
+            await close_writer(writer)
 
     async def send_message(self, msg: SbeMdMessage) -> None:
         """Encode and transmit a length-prefixed SBE-MD message."""

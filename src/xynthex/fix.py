@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Self
 
+from xynthex._stream import close_writer
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.types import DEFAULT_FIX_HOST, DEFAULT_FIX_PORT, U64_MAX
 
@@ -512,8 +513,7 @@ class FixClient:
         self._reader = None
         self._writer = None
         if writer is not None:
-            writer.close()
-            await writer.wait_closed()
+            await close_writer(writer)
 
     async def send_fields(
         self,
