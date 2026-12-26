@@ -3,8 +3,24 @@
 
 from __future__ import annotations
 
+from xynthex.auth import (
+    MAX_DEPOSIT_QUANTA,
+    SESSION_COOKIE_NAME,
+    AccountRole,
+    ApiKeyRecord,
+    AuthClient,
+    CreatedApiKey,
+    DepositAccepted,
+    GatewayToken,
+    GuestSession,
+    KeyScope,
+    PublicEndpoints,
+    UserKind,
+    bootstrap_guest,
+)
 from xynthex.errors import (
     ApiError,
+    AuthError,
     CodecError,
     ProtocolError,
     SessionError,
@@ -77,7 +93,7 @@ from xynthex.types import (
 )
 from xynthex.ws import WsClient
 
-XYNTHEX_SERVER_VERSION: str = "1.2.37"
+XYNTHEX_SERVER_VERSION: str = "1.2.60"
 
 __all__ = [
     "DEFAULT_FIX_HOST",
@@ -92,15 +108,23 @@ __all__ = [
     "EXEC_INST_REDUCE_ONLY",
     "FIX_BEGIN_STRING",
     "FIX_TARGET_COMP_ID",
+    "MAX_DEPOSIT_QUANTA",
+    "SESSION_COOKIE_NAME",
     "SOH",
     "XYNTHEX_SERVER_VERSION",
+    "AccountRole",
     "ApiError",
+    "ApiKeyRecord",
+    "AuthClient",
     "AuthConfig",
+    "AuthError",
     "CancelReason",
     "CloseReason",
     "CodMode",
     "CodecError",
+    "CreatedApiKey",
     "Dec128",
+    "DepositAccepted",
     "FixAccountReportStatus",
     "FixBusinessMessageReject",
     "FixClient",
@@ -117,8 +141,11 @@ __all__ = [
     "FixSecurityStatus",
     "FixTestRequest",
     "FixpFlow",
+    "GatewayToken",
+    "GuestSession",
     "InstrumentKind",
     "InstrumentStatus",
+    "KeyScope",
     "Liquidity",
     "MassCancelOutcome",
     "MassCancelScope",
@@ -129,6 +156,7 @@ __all__ = [
     "OrderStatus",
     "ParsedFixMessage",
     "ProtocolError",
+    "PublicEndpoints",
     "PutCall",
     "ReasonCode",
     "RestClient",
@@ -140,8 +168,10 @@ __all__ = [
     "TriggerCancelReason",
     "TriggerOp",
     "TriggerSource",
+    "UserKind",
     "WsClient",
     "XynthexError",
+    "bootstrap_guest",
     "compute_checksum",
     "decode_fix_message",
     "encode_fix_message",

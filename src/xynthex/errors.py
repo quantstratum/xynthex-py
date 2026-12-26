@@ -34,6 +34,26 @@ class ApiError(XynthexError):
         super().__init__(f"rest api error {status_code}{location}: {reason}{suffix}")
 
 
+class AuthError(XynthexError):
+    """HTTP error returned by the Xynthex account and authentication API."""
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        *,
+        path: str | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.message = message
+        self.path = path
+        self.retry_after = retry_after
+        location = f" on {path}" if path else ""
+        suffix = f" (retry_after={retry_after}s)" if retry_after is not None else ""
+        super().__init__(f"auth api error {status_code}{location}: {message}{suffix}")
+
+
 class ProtocolError(XynthexError):
     """Protocol violation or unexpected message on a gateway connection."""
 

@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.37-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.37)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.60-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.60)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,6 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.7.x` | `1.2.60` | `1.2.60` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.4.x` | `1.2.12` | `1.2.12` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -31,6 +32,11 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 ## Key Features
 
+- **Account, Session & API Key Management (`AuthClient` & `bootstrap_guest`)**:
+  - Full coverage of the Xynthex `/auth/*` API: `health`, `config`, `openapi`, `create_guest`, `logout`, `me`, `update_account`, `deposit` (exact integer quanta up to `10^15`), `list_api_keys`, `create_api_key`, `revoke_api_key`, and `gateway_token`.
+  - Supports both in-memory `xynthex_session` cookie mode (captured from `Set-Cookie` on guest sign-in and refreshed on `gateway_token`, cleared on `logout`) and `account`-scoped API key Bearer mode.
+  - One-call `bootstrap_guest()` helper that creates a temporary 24-hour guest account, optionally configures role and cancel-on-disconnect, deposits test funds, mints a scoped API key, and returns a `GuestSession` with a ready-to-use `RestClient`.
+  - Automatic redaction of secret API key tokens, gateway tokens, and session cookies in `repr()`.
 - **All Five Async TLS Gateways in One Package**:
   - **REST API** (`RestClient`): Market data, run history (`run`, `runs(before=..., limit=...)`), instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, account summary (`account`, including `AccountAnswer.previousRun`, `SettledRow.atRunStart`, and `ClosedTotals` via `collateral.closed`), paginated & filtered positions with optional Greeks (`positions`, `position`), full order entry (`place_order(instrument=..., symbol=...)`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills(from_seq=..., limit=..., adl=..., run_id=...)`), session management (`session`, `close_session`), and public `/auth/config` discovery.
   - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates (including `ClosedTotals` via `collateral.closed` on `collateral` and `accountSnapshot`), session takeover (`open_session(..., takeover=True)` / `sessionClosed` `"takenOver"`), order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
@@ -48,7 +54,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 - **Unified S1 Reason Codes, Cancel Reasons & Exception Hierarchy**:
   - Complete `ReasonCode` (`IntEnum`) covering all 35 Xynthex S1 reason codes (`0..34`, including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, and `ReasonCode.UNKNOWN_POSITION`) with canonical PascalCase `.wire_name` lookup.
   - Complete `CancelReason` (`IntEnum`, `0..12`, including `CancelReason.EXPIRED` and `CancelReason.PRICE_BAND`).
-  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param` and `detail` fields), `ProtocolError`, `SessionError`, and `CodecError`.
+  - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param` and `detail` fields), `AuthError` (with `status_code`, `message`, and optional `retry_after`), `ProtocolError`, `SessionError`, and `CodecError`.
 - **Minimal Runtime Dependencies**:
   - Depends only on `httpx>=0.28.1` and `websockets>=15.0.1`.
   - The FIX 4.4, FIXP, SBE-OE, and SBE-MD wire codecs and async TLS transports are implemented purely with the Python standard library (`asyncio`, `ssl`, `struct`).
@@ -78,7 +84,8 @@ flowchart LR
 | Module | Role | Key Exports |
 |---|---|---|
 | `xynthex.types` | Default endpoints, exact `Dec128`, S1 `ReasonCode` (`0..34`), wire enums, and `AuthConfig` | `Dec128`, `ReasonCode`, `EXEC_INST_POST_ONLY`, `EXEC_INST_REDUCE_ONLY`, `Side`, `OrdType`, `Tif`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `CancelReason`, `AuthConfig` |
-| `xynthex.errors` | Typed exception hierarchy for HTTP, session, protocol, and codec failures | `XynthexError`, `ApiError`, `ProtocolError`, `SessionError`, `CodecError` |
+| `xynthex.errors` | Typed exception hierarchy for HTTP, auth, session, protocol, and codec failures | `XynthexError`, `ApiError`, `AuthError`, `ProtocolError`, `SessionError`, `CodecError` |
+| `xynthex.auth` | Async account, session, deposit, and API key client (`/auth/*`) plus guest bootstrap | `AuthClient`, `bootstrap_guest`, `GuestSession`, `CreatedApiKey`, `ApiKeyRecord`, `DepositAccepted`, `GatewayToken`, `AccountRole`, `KeyScope`, `UserKind`, `MAX_DEPOSIT_QUANTA` |
 | `xynthex.rest` | Async REST client over `httpx.AsyncClient` with `Decimal` JSON decoding, run history (`runs`), account (`previousRun`, `SettledRow.atRunStart`, `ClosedTotals` via `collateral.closed`), positions, order entry (`symbol`/`instrument`), mass cancel, triggers, fills (`adl`, `run_id`), and session management | `RestClient` |
 | `xynthex.ws` | Async WebSocket client and compact JSON frame builders with 64 KiB frame validation | `WsClient`, `build_hello`, `build_subscribe`, `build_new_order`, `build_mass_cancel`, `build_place_trigger` |
 | `xynthex.fix` | Async FIX 4.4 TLS client, `BodyLength`/`CheckSum` codec, and typed message parsers | `FixClient`, `FixMessage`, `FixLogonAck`, `FixExecutionReport`, `FixMassCancelReport`, `encode_fix_message`, `decode_fix_message` |
@@ -89,7 +96,34 @@ flowchart LR
 
 ## Live Public Instance & Endpoints
 
-A public Xynthex venue is hosted at **[https://xynthex.quantstratum.com](https://xynthex.quantstratum.com)**. Sign in with Google OIDC or create a 24-hour guest account in the web terminal to issue a unified Ed25519 API key.
+A public Xynthex venue is hosted at **[https://xynthex.quantstratum.com](https://xynthex.quantstratum.com)**. You can either bootstrap a temporary 24-hour guest account programmatically with `bootstrap_guest()` / `AuthClient.create_guest()`, or sign in with Google in a browser to manage a persistent account.
+
+### Google Sign-In Flow (Persistent Accounts)
+
+Google OIDC sign-in (`/auth/google/login` and `/auth/google/callback`) is browser-only because Google requires an interactive consent screen with PKCE:
+
+1. Open [https://xynthex.quantstratum.com](https://xynthex.quantstratum.com) in your browser and sign in with Google.
+2. In the account panel, create an Ed25519 API key with the `account` scope (plus `trade` if the same key will trade).
+3. Pass that key to `AuthClient(api_key="...")` to manage your account, deposit test funds, and rotate or revoke keys from Python without needing a browser cookie.
+
+### Web-to-Client Action Mapping
+
+| Web Terminal Action | HTTP Endpoint | `xynthex` Method | Auth Mode |
+|---|---|---|---|
+| Check auth service health | `GET /auth/health` | `AuthClient.health()` | Public |
+| Discover endpoints & sign-in options | `GET /auth/config` | `AuthClient.config()` / `RestClient.auth_config()` | Public |
+| Download auth OpenAPI schema | `GET /auth/openapi.json` | `AuthClient.openapi()` | Public |
+| Start 24-hour guest account | `POST /auth/guest` | `AuthClient.create_guest()` / `bootstrap_guest()` | Public (sets session cookie) |
+| Sign out (deletes guest account & revokes keys) | `POST /auth/logout` | `AuthClient.logout()` | Session cookie |
+| View signed-in profile & account ID | `GET /auth/me` | `AuthClient.me()` | Session or `account` key |
+| Change trading role / cancel-on-disconnect | `PATCH /auth/account` | `AuthClient.update_account(...)` | Session or `account` key |
+| Deposit test cash / base quanta | `POST /auth/deposit` | `AuthClient.deposit(cash=..., base=...)` | Session or `account` key |
+| List personal API keys | `GET /auth/api-keys` | `AuthClient.list_api_keys()` | Session or `account` key |
+| Create scoped Ed25519 API key | `POST /auth/api-keys` | `AuthClient.create_api_key(...)` | Session or `account` key |
+| Revoke an API key | `DELETE /auth/api-keys/{id}` | `AuthClient.revoke_api_key(key_id, allow_self=...)` | Session or `account` key |
+| Mint 15-minute web gateway token | `POST /auth/gateway-token` | `AuthClient.gateway_token()` | Session cookie only |
+| Inspect account, equity, positions & orders | `GET /api/v1/*` | `RestClient.account()`, `equity()`, `positions()`, `orders()` | `trade` key |
+| Place, replace, cancel & mass-cancel orders | `POST`/`PUT`/`DELETE /api/v1/orders*` | `RestClient.place_order()`, `WsClient`, `FixClient`, `SbeOeClient` | `trade` key |
 
 | Gateway / Endpoint | Default Target | Transport & Framing | Authentication | Frame Limit |
 |---|---|---|---|---|
@@ -131,7 +165,47 @@ make pre-push
 
 ## Quick Start
 
-Set your API token (and numeric `account_id` for FIX 4.4 and SBE-OE) from [xynthex.quantstratum.com](https://xynthex.quantstratum.com).
+### 0. Guest Bootstrap & Account Management (`AuthClient`)
+
+Run directly against `https://xynthex.quantstratum.com` with zero manual setup. Note that calling `await guest.auth.logout()` (or `await guest.close(logout=True)`) permanently deletes the temporary guest account and revokes all of its API keys.
+
+```python
+import asyncio
+from xynthex import AuthClient, bootstrap_guest
+
+
+async def main() -> None:
+    # One-call guest bootstrap: creates a guest account, sets role, deposits test funds,
+    # mints an API key, and configures a RestClient.
+    async with await bootstrap_guest(
+        base_url="https://xynthex.quantstratum.com",
+        label="quickstart-bot",
+        role="retail",
+        cancel_on_disconnect=True,
+        cash=100_000_000_000,  # 100,000 USDC in 10^-6 quanta
+        scopes=("trade", "account"),
+    ) as guest:
+        print("account:", guest.user["accountId"], guest.api_key.sender_comp_id)
+        status = await guest.rest.status()
+        account = await guest.rest.account()
+        print("phase:", status["phase"], "account keys:", list(account.keys()))
+
+        # Use the minted account-scoped API key directly with AuthClient.
+        async with AuthClient(
+            base_url="https://xynthex.quantstratum.com",
+            api_key=guest.api_key.token,
+        ) as auth:
+            keys = await auth.list_api_keys()
+            print("active api keys:", len(keys))
+
+        # Optional: delete the temporary guest account and revoke its keys when finished.
+        await guest.auth.logout()
+
+
+asyncio.run(main())
+```
+
+Set your API token (and numeric `account_id` for FIX 4.4 and SBE-OE) from [xynthex.quantstratum.com](https://xynthex.quantstratum.com) for the protocol examples below.
 
 ### 1. REST API & Endpoint Discovery
 
@@ -278,8 +352,9 @@ xynthex-py/
 │   └── xynthex/
 │       ├── __init__.py       # Top-level public API exports
 │       ├── py.typed          # PEP 561 typed package marker
-│       ├── errors.py         # XynthexError hierarchy (Api, Protocol, Session, Codec)
+│       ├── errors.py         # XynthexError hierarchy (Api, Auth, Protocol, Session, Codec)
 │       ├── types.py          # Dec128, ReasonCode (0..34), wire enums, AuthConfig
+│       ├── auth.py           # Async account, session, deposit, and API key client (/auth/*)
 │       ├── rest.py           # Async REST client (/api/v1/* and /auth/config)
 │       ├── ws.py             # Async WebSocket client and JSON frame builders (/ws)
 │       ├── fix.py            # Async FIX 4.4 TLS client and SOH tag-value codec (:9878)
