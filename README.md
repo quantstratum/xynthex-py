@@ -323,6 +323,8 @@ asyncio.run(main())
 
 ### 3. WebSocket (Market Data & Order Entry)
 
+While market data is subscribed (such as `scope="all"`), the application must read continuously with `await ws.recv()` or `async for msg in ws`. If the application stops reading while market data is flowing, the receive buffer fills, keepalive pongs stop, the venue closes the session, and the next call raises `SessionError` (for example with `keepalive ping timeout`).
+
 ```python
 import asyncio
 from xynthex import WsClient
@@ -356,7 +358,7 @@ asyncio.run(main())
 
 ### 4. FIX 4.4 Order Entry
 
-Keeping a FIX 4.4 session alive is the application's responsibility: `FixClient` does not send heartbeats automatically. Call `await fix.heartbeat()` at least once every `heartbeat_int` seconds (the `HeartBtInt (108)` negotiated in `logon()`, default `30` s; sending every `heartbeat_int / 2` seconds leaves margin for network delay), and reply to any incoming `FixTestRequest` with `await fix.heartbeat(test_req_id=msg.test_req_id)`. If the session stays quiet past the heartbeat window, the venue closes it.
+Keeping a FIX 4.4 session alive is the application's responsibility: `FixClient` does not send heartbeats automatically. Call `await fix.heartbeat()` at least once every `heartbeat_int` seconds (the `HeartBtInt (108)` negotiated in `logon()`, default `30` s; sending every `heartbeat_int / 2` seconds leaves margin for network delay), and reply to any incoming `FixTestRequest` with `await fix.heartbeat(test_req_id=msg.test_req_id)`. If the session stays quiet past the heartbeat window, the venue closes it. `FixClient` does not read in the background: after the venue closes the session, sends can continue returning without an error until the application reads the close.
 
 ```python
 import asyncio
@@ -405,6 +407,8 @@ asyncio.run(main())
 
 ### 5. SBE Market Data
 
+`SbeMdClient` does not read in the background: read continuously with `await md.read_message()` or `async for msg in md` while subscribed so incoming frames and venue closes are observed promptly.
+
 ```python
 import asyncio
 from xynthex import MdScope, SbeMdClient
@@ -426,7 +430,7 @@ asyncio.run(main())
 
 ### 6. SBE Order Entry (FIXP)
 
-Keeping an SBE Order Entry session alive is the application's responsibility: `SbeOeClient` does not send keepalives automatically. Call `await oe.send_heartbeat()` at least once every `keepalive_interval_ms` milliseconds (default `30_000` ms, returned on `EstablishmentAck.keepalive_interval`; sending every `ack.keepalive_interval / 2_000` seconds leaves margin for network delay). On the default idempotent flow `send_heartbeat()` emits FIXP `Sequence (8)`, and on an unsequenced flow it emits `UnsequencedHeartbeat (10)`. If the session stays quiet past the keepalive window, the venue terminates it with `keepalive interval lapsed`.
+Keeping an SBE Order Entry session alive is the application's responsibility: `SbeOeClient` does not send keepalives automatically. Call `await oe.send_heartbeat()` at least once every `keepalive_interval_ms` milliseconds (default `30_000` ms, returned on `EstablishmentAck.keepalive_interval`; sending every `ack.keepalive_interval / 2_000` seconds leaves margin for network delay). On the default idempotent flow `send_heartbeat()` emits FIXP `Sequence (8)`, and on an unsequenced flow it emits `UnsequencedHeartbeat (10)`. If the session stays quiet past the keepalive window, the venue terminates it with `keepalive interval lapsed`. `SbeOeClient` does not read in the background: after the venue closes or terminates the session, sends can continue returning without an error until the application reads the close.
 
 ```python
 import asyncio
