@@ -7,6 +7,8 @@ import asyncio
 import struct
 from decimal import Decimal
 
+import pytest
+
 from xynthex.sbe.codec import (
     SOFH_HEADER_LEN,
     SbeHeader,
@@ -313,3 +315,82 @@ async def test_sbe_oe_client_loopback_fixp_handshake_and_order() -> None:
         await oe.send_heartbeat()
         assert oe.next_seq_no == 3
         await oe.terminate(code=0, reason="done")
+
+
+@pytest.mark.parametrize(
+    "split_at",
+    [
+        pytest.param(3, id="mid_header"),
+        pytest.param(SOFH_HEADER_LEN + 16, id="mid_payload"),
+    ],
+)
+async def test_sbe_oe_client_read_timeout_preserves_partial_frame(split_at: int) -> None:
+    rpt1 = ReportHeader(acct_seq=10, seq=20, index=0, t=500_000, session=1, replayed=False)
+    ord_hdr1 = OrderReportHeader(rpt1, 9001, 1001, 1, 0, 0, 0, 10, 0)
+    first = OrderAccepted(ord_hdr1, req_ref=1, req_session=1, limit=10_000)
+
+    rpt2 = ReportHeader(acct_seq=11, seq=21, index=0, t=500_100, session=1, replayed=False)
+    ord_hdr2 = OrderReportHeader(rpt2, 9001, 1001, 1, 0, 10, -100_000, 0, 2)
+    second = OrderDone(ord_hdr2, terminal=1, cancel_reason=0)
+
+    frame1 = encode_sofh(encode_oe(first))
+    frame2 = encode_sofh(encode_oe(second))
+    send_rest = asyncio.Event()
+
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            writer.write(
+                encode_sofh(
+                    encode_fixp(
+                        EstablishmentAck(
+                            est.session_id, est.timestamp, est.keepalive_interval, est.next_seq_no
+                        )
+                    )
+                )
+            )
+            await writer.drain()
+
+            writer.write(frame1[:split_at])
+            await writer.drain()
+            await send_rest.wait()
+            writer.write(frame1[split_at:] + frame2)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeOeClient(
+            account_id=42,
+            token="oe-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as oe,
+    ):
+        await oe.connect()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(oe.read_message(), timeout=0.05)
+        send_rest.set()
+        msg1 = await asyncio.wait_for(oe.read_message(), timeout=1.0)
+        msg2 = await asyncio.wait_for(oe.read_message(), timeout=1.0)
+        assert msg1 == first
+        assert msg2 == second

@@ -966,6 +966,7 @@ class SbeMdClient:
         self._connect_timeout = connect_timeout
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._rx_buf: bytearray = bytearray()
 
     async def __aenter__(self) -> Self:
         return self
@@ -975,6 +976,7 @@ class SbeMdClient:
 
     async def connect(self) -> MdLogonAck:
         """Open TLS connection, send ``MdLogon (1)``, and await ``MdLogonAck (2)``."""
+        self._rx_buf.clear()
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
             timeout=self._connect_timeout,
@@ -997,6 +999,7 @@ class SbeMdClient:
         writer = self._writer
         self._reader = None
         self._writer = None
+        self._rx_buf.clear()
         if writer is not None:
             await close_writer(writer)
 
@@ -1031,16 +1034,23 @@ class SbeMdClient:
             Unsubscribe(request_id=request_id, scope=int(scope), instruments=tuple(instruments))
         )
 
-    async def read_message(self) -> SbeMdMessage:
-        """Read and decode the next length-prefixed SBE-MD message."""
+    async def _fill_rx_buf(self, needed: int) -> None:
         if self._reader is None:
             raise SessionError("sbe-md client is not connected")
-        try:
-            prefix = await self._reader.readexactly(MD_LENGTH_PREFIX_LEN)
-            length = decode_md_length(prefix)
-            payload = await self._reader.readexactly(length)
-        except asyncio.IncompleteReadError as exc:
-            raise SessionError("sbe-md connection closed by peer") from exc
+        while len(self._rx_buf) < needed:
+            chunk = await self._reader.read(needed - len(self._rx_buf))
+            if not chunk:
+                raise SessionError("sbe-md connection closed by peer")
+            self._rx_buf.extend(chunk)
+
+    async def read_message(self) -> SbeMdMessage:
+        """Read and decode the next length-prefixed SBE-MD message."""
+        await self._fill_rx_buf(MD_LENGTH_PREFIX_LEN)
+        length = decode_md_length(bytes(self._rx_buf[:MD_LENGTH_PREFIX_LEN]))
+        frame_len = MD_LENGTH_PREFIX_LEN + length
+        await self._fill_rx_buf(frame_len)
+        payload = bytes(self._rx_buf[MD_LENGTH_PREFIX_LEN:frame_len])
+        del self._rx_buf[:frame_len]
         return decode_md(payload)
 
     def __aiter__(self) -> AsyncIterator[SbeMdMessage]:

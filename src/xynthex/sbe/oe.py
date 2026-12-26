@@ -1087,6 +1087,7 @@ class SbeOeClient:
         self._connect_timeout = connect_timeout
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._rx_buf: bytearray = bytearray()
         self._next_seq_no: int = 1
 
     @property
@@ -1107,6 +1108,7 @@ class SbeOeClient:
 
     async def connect(self) -> EstablishmentAck:
         """Open TLS connection and perform FIXP Negotiate + Establish handshake."""
+        self._rx_buf.clear()
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
             timeout=self._connect_timeout,
@@ -1176,6 +1178,7 @@ class SbeOeClient:
         writer = self._writer
         self._reader = None
         self._writer = None
+        self._rx_buf.clear()
         if writer is not None:
             await close_writer(writer)
 
@@ -1328,16 +1331,22 @@ class SbeOeClient:
             )
         )
 
-    async def read_message(self) -> SbeOeWireMessage:
-        """Read and decode the next SOFH-framed FIXP or SBE-OE message."""
+    async def _fill_rx_buf(self, needed: int) -> None:
         if self._reader is None:
             raise SessionError("sbe-oe client is not connected")
-        try:
-            sofh_hdr = await self._reader.readexactly(SOFH_HEADER_LEN)
-            total_len, _ = decode_sofh_header(sofh_hdr)
-            payload = await self._reader.readexactly(total_len - SOFH_HEADER_LEN)
-        except asyncio.IncompleteReadError as exc:
-            raise SessionError("sbe-oe connection closed by peer") from exc
+        while len(self._rx_buf) < needed:
+            chunk = await self._reader.read(needed - len(self._rx_buf))
+            if not chunk:
+                raise SessionError("sbe-oe connection closed by peer")
+            self._rx_buf.extend(chunk)
+
+    async def read_message(self) -> SbeOeWireMessage:
+        """Read and decode the next SOFH-framed FIXP or SBE-OE message."""
+        await self._fill_rx_buf(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(bytes(self._rx_buf[:SOFH_HEADER_LEN]))
+        await self._fill_rx_buf(total_len)
+        payload = bytes(self._rx_buf[SOFH_HEADER_LEN:total_len])
+        del self._rx_buf[:total_len]
         return decode_oe_wire(payload)
 
     def __aiter__(self) -> AsyncIterator[SbeOeWireMessage]:
