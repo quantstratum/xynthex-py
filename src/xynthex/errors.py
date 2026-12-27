@@ -20,6 +20,8 @@ class ApiError(XynthexError):
         param: str | None = None,
         detail: str | None = None,
         retry_after: int | None = None,
+        text: str | None = None,
+        sub_code: int | None = None,
     ) -> None:
         self.status_code = status_code
         self.reason = reason
@@ -27,8 +29,12 @@ class ApiError(XynthexError):
         self.param = param
         self.detail = detail
         self.retry_after = retry_after
+        self.text = text
+        self.sub_code = sub_code
         location = f" on {path}" if path else ""
         suffix = ""
+        if text:
+            suffix += f" ({text})"
         if param is not None:
             suffix += f" (param={param})"
         if retry_after is not None:
