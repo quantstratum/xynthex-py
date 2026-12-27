@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 
 from xynthex.errors import CodecError
 
@@ -20,6 +20,12 @@ DEFAULT_SBE_MD_PORT: int = 9880
 
 EXEC_INST_POST_ONLY: int = 0x01
 EXEC_INST_REDUCE_ONLY: int = 0x02
+EXEC_INST_LONG_LEG: int = 0x04
+EXEC_INST_SHORT_LEG: int = 0x08
+
+SBE_POSITION_SIDE_NONE: int = 0
+SBE_POSITION_SIDE_LONG: int = 1
+SBE_POSITION_SIDE_SHORT: int = 2
 
 U64_MASK: int = (1 << 64) - 1
 U64_MAX: int = U64_MASK
@@ -100,7 +106,7 @@ class Dec128:
 
 
 class ReasonCode(IntEnum):
-    """Unified Xynthex S1 reason codes (0..34)."""
+    """Unified Xynthex S1 reason codes (0..35)."""
 
     UNKNOWN_INSTRUMENT = 0
     NOT_ACTIVE = 1
@@ -137,6 +143,7 @@ class ReasonCode(IntEnum):
     POST_ONLY_WOULD_CROSS = 32
     REDUCE_ONLY_WOULD_INCREASE = 33
     UNKNOWN_POSITION = 34
+    POSITION_SIDE = 35
 
     @property
     def wire_name(self) -> str:
@@ -180,7 +187,98 @@ _REASON_WIRE_NAMES: dict[ReasonCode, str] = {
     ReasonCode.POST_ONLY_WOULD_CROSS: "PostOnlyWouldCross",
     ReasonCode.REDUCE_ONLY_WOULD_INCREASE: "ReduceOnlyWouldIncrease",
     ReasonCode.UNKNOWN_POSITION: "UnknownPosition",
+    ReasonCode.POSITION_SIDE: "PositionSide",
 }
+
+
+class PositionMode(StrEnum):
+    """Account derivative position mode (ADR 0028)."""
+
+    ONE_WAY = "oneWay"
+    HEDGE = "hedge"
+
+
+class PositionModeRejectReason(StrEnum):
+    """Rejection reasons returned on HTTP 409 or WS ``positionModeRejected``."""
+
+    OPEN_POSITION = "OpenPosition"
+    LIVE_ORDER = "LiveOrder"
+    OPEN_TRIGGER = "OpenTrigger"
+    UNKNOWN_ACCOUNT = "UnknownAccount"
+
+    @classmethod
+    def parse(cls, reason: str) -> PositionModeRejectReason | None:
+        """Parse a wire reason string (matching before any ``:``) into a reject reason."""
+        head = reason.split(":", 1)[0].strip()
+        try:
+            return cls(head)
+        except ValueError:
+            return None
+
+
+class PositionSide(StrEnum):
+    """Derivative position leg in hedge mode (ADR 0028)."""
+
+    LONG = "long"
+    SHORT = "short"
+
+    def to_sbe(self) -> int:
+        """Encode as SBE ``uint8`` (1=long, 2=short)."""
+        return SBE_POSITION_SIDE_LONG if self is PositionSide.LONG else SBE_POSITION_SIDE_SHORT
+
+    @classmethod
+    def from_sbe(cls, value: int) -> PositionSide | None:
+        """Decode an SBE ``uint8`` positionSide (0=none, 1=long, 2=short)."""
+        if value == SBE_POSITION_SIDE_NONE:
+            return None
+        if value == SBE_POSITION_SIDE_LONG:
+            return cls.LONG
+        if value == SBE_POSITION_SIDE_SHORT:
+            return cls.SHORT
+        raise CodecError(f"unknown sbe positionSide: {value}")
+
+    def to_exec_inst_bit(self) -> int:
+        """Return the SBE ``NewOrder.execInst`` bit for this leg (4=long, 8=short)."""
+        return EXEC_INST_LONG_LEG if self is PositionSide.LONG else EXEC_INST_SHORT_LEG
+
+    def to_fix_position_effect(self, side: Side | str) -> str:
+        """Return FIX 4.4 ``PositionEffect (77)`` (``'O'`` or ``'C'``) for ``side``.
+
+        Mapping: buy+long='O', buy+short='C', sell+long='C', sell+short='O'.
+        """
+        is_buy = _normalize_is_buy(side)
+        if is_buy:
+            return "O" if self is PositionSide.LONG else "C"
+        return "C" if self is PositionSide.LONG else "O"
+
+    @classmethod
+    def from_fix_position_effect(
+        cls,
+        side: Side | str,
+        position_effect: str | None,
+    ) -> PositionSide | None:
+        """Derive ``PositionSide`` from FIX ``Side (54)`` and ``PositionEffect (77)``."""
+        if position_effect is None:
+            return None
+        if position_effect not in ("O", "C"):
+            raise CodecError(
+                f"invalid fix PositionEffect (77): {position_effect!r} (expected 'O' or 'C')"
+            )
+        is_buy = _normalize_is_buy(side)
+        if is_buy:
+            return cls.LONG if position_effect == "O" else cls.SHORT
+        return cls.LONG if position_effect == "C" else cls.SHORT
+
+
+def _normalize_is_buy(side: Side | str) -> bool:
+    if isinstance(side, Side):
+        return side is Side.BUY
+    lowered = side.strip().lower()
+    if lowered in ("1", "buy"):
+        return True
+    if lowered in ("2", "sell"):
+        return False
+    raise CodecError(f"invalid order side for position effect: {side!r}")
 
 
 class Side(IntEnum):
@@ -334,6 +432,20 @@ class CloseReason(IntEnum):
     HEARTBEAT_TIMEOUT = 2
     SLOW_CONSUMER = 3
     OPERATOR = 4
+
+
+class TriggerReject(IntEnum):
+    """Trigger rejection reason (SBE ``TriggerRejected`` wire values)."""
+
+    UNKNOWN_ACCOUNT = 0
+    UNKNOWN_INSTRUMENT = 1
+    INVALID = 2
+    DUPLICATE_CL_ORD_ID = 3
+    UNKNOWN_TRIGGER = 4
+    NOT_OWNER = 5
+    SESSION = 6
+    QUANTITY_OUT_OF_RANGE = 7
+    POSITION_SIDE = 8
 
 
 class TriggerCancelReason(IntEnum):

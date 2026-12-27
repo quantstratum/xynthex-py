@@ -10,14 +10,24 @@ import pytest
 from xynthex import XYNTHEX_SERVER_VERSION
 from xynthex.errors import CodecError
 from xynthex.types import (
+    EXEC_INST_LONG_LEG,
     EXEC_INST_POST_ONLY,
     EXEC_INST_REDUCE_ONLY,
+    EXEC_INST_SHORT_LEG,
+    SBE_POSITION_SIDE_LONG,
+    SBE_POSITION_SIDE_NONE,
+    SBE_POSITION_SIDE_SHORT,
     CancelReason,
     Dec128,
     MassCancelOutcome,
     MassCancelScope,
     MassCancelSide,
+    PositionMode,
+    PositionModeRejectReason,
+    PositionSide,
     ReasonCode,
+    Side,
+    TriggerReject,
 )
 
 
@@ -47,10 +57,10 @@ def test_dec128_rejects_non_finite_and_out_of_range() -> None:
         Dec128(lo=0, hi=0, scale=256)
 
 
-def test_reason_codes_cover_0_through_34() -> None:
+def test_reason_codes_cover_0_through_35() -> None:
     codes = list(ReasonCode)
-    assert len(codes) == 35
-    assert [int(c) for c in codes] == list(range(35))
+    assert len(codes) == 36
+    assert [int(c) for c in codes] == list(range(36))
     assert ReasonCode.UNKNOWN_INSTRUMENT.wire_name == "UnknownInstrument"
     assert ReasonCode.INSUFFICIENT_COLLATERAL.wire_name == "InsufficientCollateral"
     assert ReasonCode.REDUCE_ONLY.wire_name == "ReduceOnly"
@@ -60,7 +70,9 @@ def test_reason_codes_cover_0_through_34() -> None:
     assert ReasonCode.REDUCE_ONLY_WOULD_INCREASE.wire_name == "ReduceOnlyWouldIncrease"
     assert int(ReasonCode.UNKNOWN_POSITION) == 34
     assert ReasonCode.UNKNOWN_POSITION.wire_name == "UnknownPosition"
-    assert XYNTHEX_SERVER_VERSION == "1.2.62"
+    assert int(ReasonCode.POSITION_SIDE) == 35
+    assert ReasonCode.POSITION_SIDE.wire_name == "PositionSide"
+    assert XYNTHEX_SERVER_VERSION == "1.2.76"
     for code in codes:
         assert code.wire_name[0].isupper()
 
@@ -80,3 +92,52 @@ def test_v114_cancel_reason_exec_inst_and_mass_cancel_enums() -> None:
     assert int(MassCancelSide.BOTH) == 2
     assert int(MassCancelOutcome.APPLIED) == 0
     assert int(MassCancelOutcome.REJECTED) == 1
+
+
+def test_hedge_mode_types_sbe_and_fix_helpers() -> None:
+    assert PositionMode.ONE_WAY.value == "oneWay"
+    assert PositionMode.HEDGE.value == "hedge"
+    assert PositionSide.LONG.value == "long"
+    assert PositionSide.SHORT.value == "short"
+
+    assert SBE_POSITION_SIDE_NONE == 0
+    assert SBE_POSITION_SIDE_LONG == 1
+    assert SBE_POSITION_SIDE_SHORT == 2
+    assert PositionSide.LONG.to_sbe() == 1
+    assert PositionSide.SHORT.to_sbe() == 2
+    assert PositionSide.from_sbe(0) is None
+    assert PositionSide.from_sbe(1) is PositionSide.LONG
+    assert PositionSide.from_sbe(2) is PositionSide.SHORT
+    with pytest.raises(CodecError):
+        PositionSide.from_sbe(3)
+
+    assert EXEC_INST_LONG_LEG == 4
+    assert EXEC_INST_SHORT_LEG == 8
+    assert PositionSide.LONG.to_exec_inst_bit() == 4
+    assert PositionSide.SHORT.to_exec_inst_bit() == 8
+
+    assert PositionSide.LONG.to_fix_position_effect("1") == "O"
+    assert PositionSide.LONG.to_fix_position_effect(Side.BUY) == "O"
+    assert PositionSide.SHORT.to_fix_position_effect("1") == "C"
+    assert PositionSide.LONG.to_fix_position_effect("2") == "C"
+    assert PositionSide.SHORT.to_fix_position_effect("2") == "O"
+    assert PositionSide.SHORT.to_fix_position_effect(Side.SELL) == "O"
+
+    assert PositionSide.from_fix_position_effect("1", "O") is PositionSide.LONG
+    assert PositionSide.from_fix_position_effect("1", "C") is PositionSide.SHORT
+    assert PositionSide.from_fix_position_effect("2", "C") is PositionSide.LONG
+    assert PositionSide.from_fix_position_effect("2", "O") is PositionSide.SHORT
+    assert PositionSide.from_fix_position_effect("1", None) is None
+    with pytest.raises(CodecError):
+        PositionSide.from_fix_position_effect("1", "R")
+
+    assert PositionModeRejectReason.parse("OpenPosition") is PositionModeRejectReason.OPEN_POSITION
+    assert PositionModeRejectReason.parse("LiveOrder") is PositionModeRejectReason.LIVE_ORDER
+    assert PositionModeRejectReason.parse("OpenTrigger") is PositionModeRejectReason.OPEN_TRIGGER
+    assert (
+        PositionModeRejectReason.parse("UnknownAccount") is PositionModeRejectReason.UNKNOWN_ACCOUNT
+    )
+    assert PositionModeRejectReason.parse("SessionLimit") is None
+
+    assert int(TriggerReject.POSITION_SIDE) == 8
+    assert [int(r) for r in TriggerReject] == list(range(9))

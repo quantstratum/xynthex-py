@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE Market Data codecs (Schema 22617, Version 4, Templates 1..24) and async TLS client."""
+"""SBE Market Data codecs (Schema 22617, Version 5, Templates 1..24) and async TLS client."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
 APP_SCHEMA_ID: int = 22617
-APP_SCHEMA_VERSION: int = 4
+APP_SCHEMA_VERSION: int = 5
 _LIVENESS_MULTIPLIER: int = 3
 _DEFAULT_MD_HEARTBEAT_S: float = 5.0
 

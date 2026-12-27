@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE 1.0, FIXP (Schema 2748 v0), SBE-MD, and SBE-OE (Schema 22617 v4) support."""
+"""SBE 1.0, FIXP (Schema 2748 v0), SBE-MD, and SBE-OE (Schema 22617 v5) support."""
 
 from __future__ import annotations
 

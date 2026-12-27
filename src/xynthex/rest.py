@@ -11,7 +11,7 @@ from urllib.parse import quote
 import httpx
 
 from xynthex.errors import ApiError, CodecError
-from xynthex.types import DEFAULT_REST_BASE_URL, AuthConfig
+from xynthex.types import DEFAULT_REST_BASE_URL, AuthConfig, PositionMode, PositionSide
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -23,6 +23,24 @@ type RestOrdType = Literal["limit", "market"]
 type RestTif = Literal["gtc", "ioc", "fok"]
 type RestTriggerSource = Literal["last", "mark", "index"]
 type RestTriggerOp = Literal["atOrAbove", "atOrBelow"]
+type RestPositionMode = Literal["oneWay", "hedge"]
+type RestPositionSide = Literal["long", "short"]
+
+
+def _position_mode_str(mode: PositionMode | RestPositionMode) -> str:
+    if isinstance(mode, PositionMode):
+        return mode.value
+    if mode in ("oneWay", "hedge"):
+        return mode
+    raise CodecError(f"invalid position mode: {mode!r} (expected 'oneWay' or 'hedge')")
+
+
+def _position_side_str(position_side: PositionSide | RestPositionSide) -> str:
+    if isinstance(position_side, PositionSide):
+        return position_side.value
+    if position_side in ("long", "short"):
+        return position_side
+    raise CodecError(f"invalid positionSide: {position_side!r} (expected 'long' or 'short')")
 
 
 def _u64_str(value: int, field: str) -> str:
@@ -299,6 +317,17 @@ class RestClient:
         """``GET /api/v1/account``."""
         return await self._get("/api/v1/account")
 
+    async def get_position_mode(self) -> JsonDict:
+        """``GET /api/v1/account/position-mode``."""
+        return await self._get("/api/v1/account/position-mode")
+
+    async def set_position_mode(self, mode: PositionMode | RestPositionMode) -> JsonDict:
+        """``PUT /api/v1/account/position-mode``."""
+        return await self._put(
+            "/api/v1/account/position-mode",
+            json_body={"mode": _position_mode_str(mode)},
+        )
+
     async def positions(
         self,
         *,
@@ -363,6 +392,7 @@ class RestClient:
         tif: RestTif | None = None,
         post_only: bool = False,
         reduce_only: bool = False,
+        position_side: PositionSide | RestPositionSide | None = None,
     ) -> JsonDict:
         """``POST /api/v1/orders`` (accepts HTTP 200 and 202)."""
         if instrument is None and symbol is None:
@@ -385,6 +415,8 @@ class RestClient:
             body["postOnly"] = True
         if reduce_only:
             body["reduceOnly"] = True
+        if position_side is not None:
+            body["positionSide"] = _position_side_str(position_side)
         return await self._post("/api/v1/orders", json_body=body)
 
     async def mass_cancel_orders(
@@ -468,6 +500,7 @@ class RestClient:
         tif: RestTif | None = None,
         reduce_only: bool = False,
         oco: int | None = None,
+        position_side: PositionSide | RestPositionSide | None = None,
     ) -> JsonDict:
         """``POST /api/v1/triggers`` (accepts HTTP 200 and 202).
 
@@ -494,6 +527,8 @@ class RestClient:
             body["reduceOnly"] = True
         if oco is not None:
             body["oco"] = _u64_str(oco, "oco")
+        if position_side is not None:
+            body["positionSide"] = _position_side_str(position_side)
         return await self._post("/api/v1/triggers", json_body=body)
 
     async def cancel_trigger(self, cl_ord_id: int) -> JsonDict:

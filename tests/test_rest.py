@@ -675,3 +675,103 @@ async def test_rest_client_error_without_reports_sets_text_and_sub_code_none() -
         assert bool_err.text is None
         assert bool_err.sub_code is None
         assert str(bool_err) == "rest api error 422 on /api/v1/orders: BookRefused"
+
+
+async def test_rest_hedge_mode_position_mode_409_and_position_side() -> None:
+    from xynthex.types import PositionMode, PositionModeRejectReason, PositionSide
+
+    seen: list[tuple[str, str, dict[str, object] | None]] = []
+    mode_state: dict[str, str] = {"mode": "oneWay"}
+    reject_reason: dict[str, str | None] = {"value": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append((request.method, request.url.path, body))
+        if request.url.path == "/api/v1/account/position-mode":
+            if request.method == "GET":
+                return httpx.Response(200, json={"mode": mode_state["mode"]})
+            if reject_reason["value"] is not None:
+                return httpx.Response(409, json={"reason": reject_reason["value"]})
+            assert isinstance(body, dict)
+            mode_state["mode"] = str(body["mode"])
+            return httpx.Response(200, json={"mode": mode_state["mode"]})
+        if request.url.path == "/api/v1/account":
+            return httpx.Response(
+                200,
+                json={
+                    "seq": "10",
+                    "positionMode": mode_state["mode"],
+                    "settled": [
+                        {
+                            "seq": "9",
+                            "t": "1700000000",
+                            "instrument": 1,
+                            "positionSide": "long",
+                            "lots": "5",
+                            "price": "100.0",
+                            "cash": "250000",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"outcome": "accepted", "reports": []})
+
+    async with RestClient(token="hedge-tok", transport=httpx.MockTransport(handler)) as client:
+        assert await client.get_position_mode() == {"mode": "oneWay"}
+        assert await client.set_position_mode(PositionMode.HEDGE) == {"mode": "hedge"}
+        assert await client.get_position_mode() == {"mode": "hedge"}
+
+        for raw_reason, expected_enum in (
+            ("OpenPosition", PositionModeRejectReason.OPEN_POSITION),
+            ("LiveOrder", PositionModeRejectReason.LIVE_ORDER),
+            ("OpenTrigger", PositionModeRejectReason.OPEN_TRIGGER),
+            ("UnknownAccount", PositionModeRejectReason.UNKNOWN_ACCOUNT),
+        ):
+            reject_reason["value"] = raw_reason
+            with pytest.raises(ApiError) as exc_info:
+                await client.set_position_mode("oneWay")
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.reason == raw_reason
+            assert exc_info.value.position_mode_reject_reason is expected_enum
+
+        reject_reason["value"] = None
+        await client.place_order(
+            cl_ord_id=501,
+            instrument=1,
+            side="buy",
+            qty=2,
+            ord_type="market",
+            position_side=PositionSide.LONG,
+        )
+        await client.place_order(
+            cl_ord_id=502,
+            instrument=1,
+            side="sell",
+            qty=2,
+            ord_type="market",
+        )
+        await client.place_trigger(
+            cl_ord_id=503,
+            instrument=1,
+            side="sell",
+            qty=2,
+            source="mark",
+            op="atOrBelow",
+            level=9_500,
+            ord_type="market",
+            reduce_only=True,
+            position_side=PositionSide.LONG,
+        )
+        acct = await client.account()
+        assert acct["positionMode"] == "hedge"
+        assert acct["settled"][0]["positionSide"] == "long"
+
+    order_long_body = seen[-4][2]
+    order_none_body = seen[-3][2]
+    trig_long_body = seen[-2][2]
+    assert order_long_body is not None
+    assert order_long_body["positionSide"] == "long"
+    assert order_none_body is not None
+    assert "positionSide" not in order_none_body
+    assert trig_long_body is not None
+    assert trig_long_body["positionSide"] == "long"

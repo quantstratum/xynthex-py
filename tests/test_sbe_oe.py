@@ -77,16 +77,22 @@ from xynthex.sbe.oe import (
     encode_oe,
 )
 from xynthex.types import (
+    EXEC_INST_LONG_LEG,
     EXEC_INST_POST_ONLY,
     EXEC_INST_REDUCE_ONLY,
+    EXEC_INST_SHORT_LEG,
+    SBE_POSITION_SIDE_LONG,
+    SBE_POSITION_SIDE_SHORT,
     CancelReason,
     Dec128,
     MassCancelOutcome,
     MassCancelScope,
     MassCancelSide,
     OrdType,
+    PositionSide,
     Side,
     Tif,
+    TriggerReject,
 )
 
 
@@ -108,37 +114,78 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
     cases: list[tuple[SbeOeMessage, int, int]] = [
         (Credentials(account=42, cod=1, secret="tok.sig"), 100, 5),
         (
-            NewOrder(1001, 1, 0, 10, 0, 10_000, 0, EXEC_INST_POST_ONLY | EXEC_INST_REDUCE_ONLY),
+            NewOrder(
+                1001,
+                1,
+                0,
+                10,
+                0,
+                10_000,
+                0,
+                EXEC_INST_POST_ONLY | EXEC_INST_REDUCE_ONLY | EXEC_INST_LONG_LEG,
+            ),
             101,
             40,
         ),
         (CancelOrder(0, 9001, 0), 102, 17),
         (ReplaceOrder(1, 0, 1001, 10_050, 12), 103, 41),
         (ReportReplayRequest(from_seq=1), 104, 8),
-        (PlaceTrigger(2001, 1, 1, 10, 1, 1, 9_500, 0, 9_450, 0, True, 2002), 105, 66),
+        (
+            PlaceTrigger(
+                2001, 1, 1, 10, 1, 1, 9_500, 0, 9_450, 0, True, 2002, SBE_POSITION_SIDE_LONG
+            ),
+            105,
+            67,
+        ),
         (CancelTrigger(2001), 106, 8),
         (MassCancel(int(MassCancelScope.INSTRUMENT), 1, int(MassCancelSide.BUY), True), 107, 7),
         (SessionInfo(5, 42, 1, 6, d001), 110, 30),
-        (OrderAccepted(ord_hdr, 1, 5, 10_000), 111, 115),
-        (OrderRejected(ord_hdr, 2, 5, 7, 0, "insufficient margin"), 112, 103),
-        (Fill(ord_hdr, 777, 0, 10_000, 5, -100), 113, 136),
-        (OrderDone(ord_hdr, 2, int(CancelReason.REDUCE_ONLY)), 114, 89),
-        (OrderReplaced(ord_hdr, 3, 5, 10_050, 12), 115, 123),
-        (ReplaceRejected(ord_hdr, 4, 5, 13, 1), 116, 103),
-        (CancelRejected(ord_hdr, 5, 5, 15), 117, 101),
+        (OrderAccepted(ord_hdr, 1, 5, 10_000, SBE_POSITION_SIDE_LONG), 111, 116),
+        (
+            OrderRejected(ord_hdr, 2, 5, 7, 0, "insufficient margin", SBE_POSITION_SIDE_SHORT),
+            112,
+            104,
+        ),
+        (Fill(ord_hdr, 777, 0, 10_000, 5, -100, SBE_POSITION_SIDE_LONG), 113, 137),
+        (
+            OrderDone(ord_hdr, 2, int(CancelReason.REDUCE_ONLY), 42, 5, SBE_POSITION_SIDE_SHORT),
+            114,
+            102,
+        ),
+        (OrderReplaced(ord_hdr, 3, 5, 10_050, 12, SBE_POSITION_SIDE_LONG), 115, 124),
+        (ReplaceRejected(ord_hdr, 4, 5, 13, 1, SBE_POSITION_SIDE_LONG), 116, 104),
+        (CancelRejected(ord_hdr, 5, 5, 15, SBE_POSITION_SIDE_SHORT), 117, 102),
         (EdgeReject(101, 6, 1001, 0, 21, "bad clOrdId"), 118, 28),
         (ReplayGap(100), 119, 8),
         (ReplayComplete(100, 150), 120, 16),
         (SessionClosed(rpt, 0, 3), 121, 38),
-        (AdlClose(rpt, 1, 1, 5, -10, 500_000, True), 122, 71),
+        (AdlClose(rpt, 1, 1, 5, -10, 500_000, True, SBE_POSITION_SIDE_SHORT), 122, 72),
         (LiquidationStatus(rpt, 1, 0), 123, 35),
         (OrderRunEnded(999), 124, 8),
         (
-            TriggerAccepted(rpt, 7, 5, 5001, 2001, 1, 1, 10, 1, 1, 9_500, 0, 9_450, 0, True, 2002),
+            TriggerAccepted(
+                rpt,
+                7,
+                5,
+                5001,
+                2001,
+                1,
+                1,
+                10,
+                1,
+                1,
+                9_500,
+                0,
+                9_450,
+                0,
+                True,
+                2002,
+                SBE_POSITION_SIDE_LONG,
+            ),
             125,
-            119,
+            120,
         ),
-        (TriggerRejected(rpt, 8, 5, 2001, 31), 126, 54),
+        (TriggerRejected(rpt, 8, 5, 2001, int(TriggerReject.POSITION_SIDE)), 126, 54),
         (TriggerFired(rpt, 5001, 2001, 10), 127, 57),
         (TriggerCancelled(rpt, 9, 5, 5001, 0), 128, 54),
         (TriggerDeferred(rpt, 5001), 129, 41),
@@ -161,7 +208,7 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
         ),
     ]
 
-    assert APP_SCHEMA_VERSION == 4
+    assert APP_SCHEMA_VERSION == 5
     for msg, expected_tid, expected_blk in cases:
         raw = encode_oe(msg)
         hdr = decode_sbe_header(raw)
@@ -183,6 +230,107 @@ def test_new_order_v3_backwards_compatible_decode() -> None:
     )
     decoded = decode_oe(v3_frame)
     assert decoded == NewOrder(1001, 1, 0, 10, 0, 10_000, 0, exec_inst=0)
+
+
+def test_sbe_v4_backward_compatibility_including_order_rejected_text() -> None:
+    from xynthex.sbe.codec import encode_quanta128, encode_var_str
+
+    rpt = ReportHeader(acct_seq=10, seq=20, index=1, t=123456, session=5, replayed=False)
+    ord_hdr = OrderReportHeader(
+        report=rpt,
+        order_id=9001,
+        cl_ord_id=1001,
+        instrument=1,
+        side=0,
+        cum_qty=5,
+        cum_cash=-500_000,
+        leaves=5,
+        status=1,
+    )
+    rpt_bytes = struct.pack("<QQIQIB", 10, 20, 1, 123456, 5, 0)
+    ord_bytes = (
+        rpt_bytes
+        + struct.pack("<QQIBQ", 9001, 1001, 1, 0, 5)
+        + encode_quanta128(-500_000)
+        + struct.pack("<QB", 5, 1)
+    )
+
+    # OrderRejected v4 (blockLength=103) must read text at offset 103, NOT 104!
+    v4_rejected = (
+        encode_sbe_header(
+            SbeHeader(block_length=103, template_id=112, schema_id=APP_SCHEMA_ID, version=4)
+        )
+        + ord_bytes
+        + struct.pack("<QIHH", 2, 5, 7, 0)
+        + encode_var_str("v4 reject text")
+    )
+    dec_rej = decode_oe(v4_rejected)
+    assert dec_rej == OrderRejected(ord_hdr, 2, 5, 7, 0, "v4 reject text", position_side=0)
+
+    # OrderRejected v5 (blockLength=104) reads position_side at 103 and text at 104.
+    v5_rejected = encode_oe(OrderRejected(ord_hdr, 2, 5, 35, 0, "v5 reject text", 2))
+    dec_rej_v5 = decode_oe(v5_rejected)
+    assert dec_rej_v5 == OrderRejected(ord_hdr, 2, 5, 35, 0, "v5 reject text", position_side=2)
+
+    # OrderDone v4 (blockLength=89) defaults req_ref, req_session, position_side to 0.
+    v4_done = (
+        encode_sbe_header(
+            SbeHeader(block_length=89, template_id=114, schema_id=APP_SCHEMA_ID, version=4)
+        )
+        + ord_bytes
+        + struct.pack("<BB", 2, int(CancelReason.REQUESTED))
+    )
+    dec_done = decode_oe(v4_done)
+    assert dec_done == OrderDone(
+        ord_hdr, 2, int(CancelReason.REQUESTED), req_ref=0, req_session=0, position_side=0
+    )
+
+    # PlaceTrigger v4 (blockLength=66) defaults position_side to 0.
+    v4_trigger = (
+        encode_sbe_header(
+            SbeHeader(block_length=66, template_id=105, schema_id=APP_SCHEMA_ID, version=4)
+        )
+        + struct.pack("<QIBQBB", 2001, 1, 1, 10, 1, 1)
+        + encode_ticks128(9_500)
+        + struct.pack("<B", 0)
+        + encode_ticks128(9_450)
+        + struct.pack("<BBQ", 0, 1, 2002)
+    )
+    dec_trig = decode_oe(v4_trigger)
+    assert dec_trig == PlaceTrigger(
+        2001, 1, 1, 10, 1, 1, 9_500, 0, 9_450, 0, True, 2002, position_side=0
+    )
+
+    # Fill v4 (blockLength=136) defaults position_side to 0.
+    v4_fill = (
+        encode_sbe_header(
+            SbeHeader(block_length=136, template_id=113, schema_id=APP_SCHEMA_ID, version=4)
+        )
+        + ord_bytes
+        + struct.pack("<QB", 777, 0)
+        + encode_ticks128(10_000)
+        + struct.pack("<Q", 5)
+        + encode_quanta128(-100)
+    )
+    assert decode_oe(v4_fill) == Fill(ord_hdr, 777, 0, 10_000, 5, -100, position_side=0)
+
+    # AdlClose v4 (blockLength=71) defaults position_side to 0.
+    v4_adl = (
+        encode_sbe_header(
+            SbeHeader(block_length=71, template_id=122, schema_id=APP_SCHEMA_ID, version=4)
+        )
+        + rpt_bytes
+        + struct.pack("<IBQq", 1, 1, 5, -10)
+        + encode_quanta128(500_000)
+        + struct.pack("<B", 1)
+    )
+    assert decode_oe(v4_adl) == AdlClose(rpt, 1, 1, 5, -10, 500_000, True, position_side=0)
+
+    # Also verify NewOrder execInst leg bits round-trip.
+    order_short = NewOrder(1002, 1, 1, 5, 0, 10_000, 0, EXEC_INST_SHORT_LEG | EXEC_INST_POST_ONLY)
+    assert decode_oe(encode_oe(order_short)) == order_short
+    assert PositionSide.from_sbe(SBE_POSITION_SIDE_LONG) is PositionSide.LONG
+    assert PositionSide.from_sbe(SBE_POSITION_SIDE_SHORT) is PositionSide.SHORT
 
 
 def test_order_done_v1212_cancel_reasons_round_trip() -> None:

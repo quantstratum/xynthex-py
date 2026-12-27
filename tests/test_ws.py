@@ -352,3 +352,104 @@ async def test_ws_send_on_server_closed_connection_raises_session_error() -> Non
                 await ws.subscribe(req_id=1, scope="account")
     assert isinstance(exc_info.value, XynthexError)
     assert isinstance(exc_info.value.__cause__, ConnectionClosed)
+
+
+def test_ws_hedge_mode_builders_and_decoders() -> None:
+    from xynthex.types import PositionMode, PositionSide
+    from xynthex.ws import build_set_position_mode
+
+    mode_frame = build_set_position_mode(req_id=77, mode=PositionMode.HEDGE)
+    assert mode_frame == {"type": "setPositionMode", "reqId": "77", "mode": "hedge"}
+
+    order_long = build_new_order(
+        req_id=78,
+        cl_ord_id=1001,
+        instrument=1,
+        side="buy",
+        qty=3,
+        ord_type="limit",
+        price=10_000,
+        tif="gtc",
+        position_side=PositionSide.LONG,
+    )
+    assert order_long["positionSide"] == "long"
+
+    order_one_way = build_new_order(
+        req_id=79,
+        cl_ord_id=1002,
+        instrument=1,
+        side="buy",
+        qty=3,
+        ord_type="limit",
+        price=10_000,
+        tif="gtc",
+    )
+    assert "positionSide" not in order_one_way
+
+    trig_short = build_place_trigger(
+        req_id=80,
+        cl_ord_id=1003,
+        instrument=1,
+        side="buy",
+        qty=3,
+        source="mark",
+        op="atOrAbove",
+        level=10_500,
+        ord_type="market",
+        price=0,
+        tif="",
+        reduce_only=True,
+        oco=0,
+        position_side=PositionSide.SHORT,
+    )
+    assert trig_short["positionSide"] == "short"
+
+    changed = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "positionModeChanged",
+                "reqRef": "77",
+                "reqSession": 5,
+                "mode": "hedge",
+                "session": 0,
+            }
+        )
+    )
+    assert changed["type"] == "positionModeChanged"
+    assert changed["mode"] == "hedge"
+
+    rejected = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "positionModeRejected",
+                "reqRef": "77",
+                "reqSession": 5,
+                "reason": "OpenPosition",
+            }
+        )
+    )
+    assert rejected["type"] == "positionModeRejected"
+    assert rejected["reason"] == "OpenPosition"
+
+    snapshot = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "accountSnapshot",
+                "seq": "50",
+                "t": "1700000000",
+                "positionMode": "hedge",
+                "positions": [
+                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "5"},
+                    {
+                        "positionId": "1:short",
+                        "instrument": 1,
+                        "positionSide": "short",
+                        "lots": "-3",
+                    },
+                ],
+            }
+        )
+    )
+    assert snapshot["positionMode"] == "hedge"
+    assert snapshot["positions"][0]["positionSide"] == "long"
+    assert snapshot["positions"][1]["positionSide"] == "short"

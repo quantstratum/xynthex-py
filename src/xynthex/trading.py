@@ -25,7 +25,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from xynthex.errors import ApiError, CodecError, ProtocolError
-from xynthex.types import InstrumentKind
+from xynthex.types import InstrumentKind, PositionMode, PositionSide
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -34,12 +34,13 @@ if TYPE_CHECKING:
         JsonDict,
         RestClient,
         RestOrdType,
+        RestPositionSide,
         RestSide,
         RestTif,
         RestTriggerOp,
         RestTriggerSource,
     )
-    from xynthex.ws import WsClient, WsFrame, WsTriggerTif
+    from xynthex.ws import WsClient, WsFrame, WsPositionMode, WsTriggerTif
 
 _OVERSIZE_DETAIL: str = (
     "position exceeds max order size; close from ticket or enable split_oversize"
@@ -64,6 +65,9 @@ _WS_PLACE_TRIGGER_REPLY_TYPES: frozenset[str] = frozenset(
 _WS_CANCEL_TRIGGER_REPLY_TYPES: frozenset[str] = frozenset(
     {"triggerCancelled", "triggerRejected", "triggerCancelRejected", "edgeReject"}
 )
+_WS_POSITION_MODE_REPLY_TYPES: frozenset[str] = frozenset(
+    {"positionModeChanged", "positionModeRejected", "edgeReject"}
+)
 
 
 class CloseSkipReason(StrEnum):
@@ -81,6 +85,13 @@ class PositionInfo:
 
     instrument: int
     lots: int
+    position_side: PositionSide | None = None
+    position_id: str | None = None
+
+    @property
+    def key(self) -> tuple[int, PositionSide | None]:
+        """Return the hedge-safe position key ``(instrument, position_side)``."""
+        return (self.instrument, self.position_side)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +113,7 @@ class OpenOrderInfo:
     session: int
     instrument: int
     cl_ord_id: int = 0
+    position_side: PositionSide | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +124,7 @@ class CloseOrderTicket:
     side: RestSide
     qty: int
     reduce_only: bool = True
+    position_side: PositionSide | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +136,7 @@ class SkippedPosition:
     lots: int
     reason: CloseSkipReason
     detail: str
+    position_side: PositionSide | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +161,7 @@ class TriggerTicket:
     price: int = 0
     tif: RestTif | None = None
     reduce_only: bool = True
+    position_side: PositionSide | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +175,7 @@ class TpSlRequest:
     source: RestTriggerSource = "mark"
     qty: int | None = None
     max_qty: int | None = None
+    position_side: PositionSide | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,14 +301,32 @@ def _parse_int(value: object, field: str) -> int:
     raise CodecError(f"field {field} must be an integer or decimal string, got {value!r}")
 
 
+def _coerce_position_side(value: object) -> PositionSide | None:
+    if value is None:
+        return None
+    if isinstance(value, PositionSide):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "long":
+            return PositionSide.LONG
+        if lowered == "short":
+            return PositionSide.SHORT
+    raise CodecError(f"invalid positionSide: {value!r} (expected 'long' or 'short')")
+
+
 def _coerce_position(raw: PositionInfo | Mapping[str, Any]) -> PositionInfo:
     if isinstance(raw, PositionInfo):
         return raw
     if "instrument" not in raw or "lots" not in raw:
         raise CodecError("position mapping requires 'instrument' and 'lots'")
+    pos_side_raw = raw.get("position_side", raw.get("positionSide"))
+    pos_id_raw = raw.get("position_id", raw.get("positionId"))
     return PositionInfo(
         instrument=_parse_int(raw["instrument"], "instrument"),
         lots=_parse_int(raw["lots"], "lots"),
+        position_side=_coerce_position_side(pos_side_raw),
+        position_id=str(pos_id_raw) if pos_id_raw is not None else None,
     )
 
 
@@ -326,11 +360,13 @@ def _coerce_open_order(raw: OpenOrderInfo | Mapping[str, Any]) -> OpenOrderInfo:
     if order_id_raw is None or "session" not in raw or "instrument" not in raw:
         raise CodecError("open order mapping requires 'orderId', 'session', and 'instrument'")
     cl_raw = raw.get("cl_ord_id", raw.get("clOrdId", 0))
+    pos_side_raw = raw.get("position_side", raw.get("positionSide"))
     return OpenOrderInfo(
         order_id=_parse_int(order_id_raw, "orderId"),
         session=_parse_int(raw["session"], "session"),
         instrument=_parse_int(raw["instrument"], "instrument"),
         cl_ord_id=_parse_int(cl_raw, "clOrdId") if cl_raw is not None else 0,
+        position_side=_coerce_position_side(pos_side_raw),
     )
 
 
@@ -387,6 +423,7 @@ def plan_close_position(
             lots=0,
             reason=CloseSkipReason.FLAT_POSITION,
             detail="position is flat",
+            position_side=pos.position_side,
         )
 
     if meta is None:
@@ -396,6 +433,7 @@ def plan_close_position(
             lots=pos.lots,
             reason=CloseSkipReason.UNKNOWN_INSTRUMENT,
             detail="instrument metadata not found",
+            position_side=pos.position_side,
         )
 
     if _is_spot_kind(meta.kind):
@@ -405,6 +443,7 @@ def plan_close_position(
             lots=pos.lots,
             reason=CloseSkipReason.SPOT_INSTRUMENT,
             detail="spot instruments are excluded from derivative position closes",
+            position_side=pos.position_side,
         )
 
     side: RestSide = "sell" if pos.lots > 0 else "buy"
@@ -418,6 +457,7 @@ def plan_close_position(
                 lots=pos.lots,
                 reason=CloseSkipReason.EXCEEDS_MAX_QTY,
                 detail=_OVERSIZE_DETAIL,
+                position_side=pos.position_side,
             )
         full_chunks, remainder = divmod(size, meta.max_qty)
         tickets = [
@@ -426,6 +466,7 @@ def plan_close_position(
                 side=side,
                 qty=meta.max_qty,
                 reduce_only=True,
+                position_side=pos.position_side,
             )
             for _ in range(full_chunks)
         ]
@@ -436,6 +477,7 @@ def plan_close_position(
                     side=side,
                     qty=remainder,
                     reduce_only=True,
+                    position_side=pos.position_side,
                 )
             )
         return tuple(tickets), None
@@ -446,6 +488,7 @@ def plan_close_position(
             side=side,
             qty=size,
             reduce_only=True,
+            position_side=pos.position_side,
         ),
     ), None
 
@@ -456,16 +499,20 @@ def plan_close_all(
     | Sequence[InstrumentMeta | Mapping[str, Any]],
     *,
     instrument_filter: int | None = None,
+    position_side_filter: PositionSide | RestPositionSide | None = None,
     split_oversize: bool = False,
 ) -> CloseAllPlan:
     """Plan reduce-only market order tickets across a list of positions."""
     inst_map = _build_instrument_map(instruments)
+    target_side = _coerce_position_side(position_side_filter)
     tickets: list[CloseOrderTicket] = []
     skipped: list[SkippedPosition] = []
 
     for raw_pos in positions:
         pos = _coerce_position(raw_pos)
         if instrument_filter is not None and pos.instrument != instrument_filter:
+            continue
+        if target_side is not None and pos.position_side != target_side:
             continue
         pos_tickets, pos_skip = plan_close_position(
             pos,
@@ -525,6 +572,7 @@ def build_tp_sl_tickets(request: TpSlRequest) -> tuple[TriggerTicket, ...]:
                 price=0,
                 tif=None,
                 reduce_only=True,
+                position_side=request.position_side,
             )
         )
     if request.sl_level is not None:
@@ -540,6 +588,7 @@ def build_tp_sl_tickets(request: TpSlRequest) -> tuple[TriggerTicket, ...]:
                 price=0,
                 tif=None,
                 reduce_only=True,
+                position_side=request.position_side,
             )
         )
     return tuple(tickets)
@@ -667,6 +716,7 @@ class RestTrading:
                     price=None,
                     tif=None,
                     reduce_only=ticket.reduce_only,
+                    position_side=ticket.position_side,
                 )
             except ApiError as exc:
                 failures.append(OrderFailure(cl_ord_id=cid, ticket=ticket, reason=exc.reason))
@@ -682,31 +732,58 @@ class RestTrading:
         self,
         instrument: int,
         *,
+        position_side: PositionSide | RestPositionSide | None = None,
         position: PositionInfo | Mapping[str, Any] | None = None,
         instrument_meta: InstrumentMeta | Mapping[str, Any] | None = None,
         split_oversize: bool = False,
     ) -> ClosePositionResult:
-        """Close a single instrument position with reduce-only market order(s).
+        """Close a single instrument position (or hedge leg) with reduce-only market order(s).
 
         If ``position`` or ``instrument_meta`` is omitted, it is fetched via REST.
         Market orders omit ``price`` and ``tif`` per the Xynthex REST OpenAPI contract.
+        In hedge mode, pass ``position_side`` (or a ``position`` carrying ``positionSide``)
+        when both legs of ``instrument`` are open.
         """
+        target_side = _coerce_position_side(position_side)
         pos_input: PositionInfo | Mapping[str, Any]
         if position is not None:
-            pos_input = position
+            coerced = _coerce_position(position)
+            if target_side is not None and coerced.position_side is None:
+                pos_input = PositionInfo(
+                    instrument=coerced.instrument,
+                    lots=coerced.lots,
+                    position_side=target_side,
+                    position_id=coerced.position_id,
+                )
+            else:
+                pos_input = coerced
         else:
             rows = await self._fetch_all_positions(instrument=instrument)
-            matched = next(
-                (
-                    r
-                    for r in rows
-                    if _parse_int(r.get("instrument", -1), "instrument") == instrument
-                ),
-                None,
-            )
-            pos_input = (
-                matched if matched is not None else PositionInfo(instrument=instrument, lots=0)
-            )
+            coerced_rows = [
+                _coerce_position(r)
+                for r in rows
+                if _parse_int(r.get("instrument", -1), "instrument") == instrument
+            ]
+            by_key: dict[tuple[int, PositionSide | None], PositionInfo] = {
+                p.key: p for p in coerced_rows
+            }
+            if target_side is not None:
+                matched = by_key.get((instrument, target_side))
+                pos_input = (
+                    matched
+                    if matched is not None
+                    else PositionInfo(instrument=instrument, lots=0, position_side=target_side)
+                )
+            elif len(by_key) == 0:
+                pos_input = PositionInfo(instrument=instrument, lots=0)
+            elif len(by_key) == 1:
+                pos_input = next(iter(by_key.values()))
+            elif (instrument, None) in by_key:
+                pos_input = by_key[(instrument, None)]
+            else:
+                raise CodecError(
+                    f"multiple hedge legs open for instrument {instrument}; specify position_side"
+                )
 
         meta_input: InstrumentMeta | Mapping[str, Any] | None
         if instrument_meta is not None:
@@ -869,6 +946,7 @@ class RestTrading:
                 tif=tif,
                 reduce_only=ticket.reduce_only,
                 oco=oco_arg,
+                position_side=ticket.position_side,
             )
         except ApiError as exc:
             return None, RejectedTrigger(cl_ord_id=cl_ord_id, ticket=ticket, reason=exc.reason)
@@ -1203,6 +1281,7 @@ class WsTrading:
                 price=0,
                 tif="ioc",
                 reduce_only=ticket.reduce_only,
+                position_side=ticket.position_side,
             )
             reply = await self._await_reply(
                 req_id=req_id,
@@ -1214,6 +1293,15 @@ class WsTrading:
                 reason = str(reply.get("reason", reply.get("type", "rejected")))
                 failures.append(OrderFailure(cl_ord_id=cid, ticket=ticket, reason=reason))
         return tuple(sent), tuple(failures)
+
+    async def set_position_mode(self, mode: PositionMode | WsPositionMode) -> WsFrame:
+        """Send ``setPositionMode`` over WebSocket and await its correlated reply."""
+        req_id = self.next_req_id()
+        await self._ws.set_position_mode(req_id=req_id, mode=mode)
+        return await self._await_reply(
+            req_id=req_id,
+            expected_types=_WS_POSITION_MODE_REPLY_TYPES,
+        )
 
     async def close_position(
         self,
@@ -1356,6 +1444,7 @@ class WsTrading:
             tif=tif,
             reduce_only=ticket.reduce_only,
             oco=oco,
+            position_side=ticket.position_side,
         )
         reply = await self._await_reply(
             req_id=req_id,

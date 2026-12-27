@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE Order Entry codecs (Schema 22617 v4, Templates 100..130) and async FIXP/TLS client."""
+"""SBE Order Entry codecs (Schema 22617 v5, Templates 100..130) and async FIXP/TLS client."""
 
 from __future__ import annotations
 
@@ -56,6 +56,8 @@ from xynthex.sbe.md import APP_SCHEMA_ID, APP_SCHEMA_VERSION
 from xynthex.types import (
     DEFAULT_SBE_OE_HOST,
     DEFAULT_SBE_OE_PORT,
+    EXEC_INST_LONG_LEG,
+    EXEC_INST_SHORT_LEG,
     CodMode,
     Dec128,
     FixpFlow,
@@ -63,6 +65,7 @@ from xynthex.types import (
     MassCancelSide,
     OrderRefBy,
     OrdType,
+    PositionSide,
     Side,
     Tif,
     TriggerOp,
@@ -212,10 +215,11 @@ class ReportReplayRequest:
 
 @dataclass(frozen=True, slots=True)
 class PlaceTrigger:
-    """PlaceTrigger (template 105, block 66).
+    """PlaceTrigger (template 105, block 67).
 
     ``oco`` is a shared OCO group identifier across linked legs (``0`` if none),
     not a partner ``cl_ord_id``.
+    ``position_side`` is 0=none, 1=long, 2=short (schema v5).
     """
 
     cl_ord_id: int
@@ -230,6 +234,7 @@ class PlaceTrigger:
     tif: int
     reduce_only: bool
     oco: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,17 +267,18 @@ class SessionInfo:
 
 @dataclass(frozen=True, slots=True)
 class OrderAccepted:
-    """OrderAccepted (template 111, block 115)."""
+    """OrderAccepted (template 111, block 116)."""
 
     order: OrderReportHeader
     req_ref: int
     req_session: int
     limit: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class OrderRejected:
-    """OrderRejected (template 112, block 103 + varString text)."""
+    """OrderRejected (template 112, block 104 + varString text)."""
 
     order: OrderReportHeader
     req_ref: int
@@ -280,11 +286,12 @@ class OrderRejected:
     reason: int
     sub_code: int
     text: str
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class Fill:
-    """Fill (template 113, block 136)."""
+    """Fill (template 113, block 137)."""
 
     order: OrderReportHeader
     trade_id: int
@@ -292,47 +299,54 @@ class Fill:
     price: int
     qty: int
     fee: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class OrderDone:
-    """OrderDone (template 114, block 89)."""
+    """OrderDone (template 114, block 102)."""
 
     order: OrderReportHeader
     terminal: int
     cancel_reason: int
+    req_ref: int = 0
+    req_session: int = 0
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class OrderReplaced:
-    """OrderReplaced (template 115, block 123)."""
+    """OrderReplaced (template 115, block 124)."""
 
     order: OrderReportHeader
     req_ref: int
     req_session: int
     price: int
     qty: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class ReplaceRejected:
-    """ReplaceRejected (template 116, block 103)."""
+    """ReplaceRejected (template 116, block 104)."""
 
     order: OrderReportHeader
     req_ref: int
     req_session: int
     reason: int
     sub_code: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class CancelRejected:
-    """CancelRejected (template 117, block 101)."""
+    """CancelRejected (template 117, block 102)."""
 
     order: OrderReportHeader
     req_ref: int
     req_session: int
     reason: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,7 +387,7 @@ class SessionClosed:
 
 @dataclass(frozen=True, slots=True)
 class AdlClose:
-    """AdlClose (template 122, block 71)."""
+    """AdlClose (template 122, block 72)."""
 
     report: ReportHeader
     instrument: int
@@ -382,6 +396,7 @@ class AdlClose:
     position: int
     cash: int
     at_mark: bool
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,7 +417,7 @@ class OrderRunEnded:
 
 @dataclass(frozen=True, slots=True)
 class TriggerAccepted:
-    """TriggerAccepted (template 125, block 119)."""
+    """TriggerAccepted (template 125, block 120)."""
 
     report: ReportHeader
     req_ref: int
@@ -420,6 +435,7 @@ class TriggerAccepted:
     tif: int
     reduce_only: bool
     oco: int
+    position_side: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,7 +623,7 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         return _header(8, TEMPLATE_REPORT_REPLAY_REQUEST) + struct.pack("<Q", msg.from_seq)
     if isinstance(msg, PlaceTrigger):
         return (
-            _header(66, TEMPLATE_PLACE_TRIGGER)
+            _header(67, TEMPLATE_PLACE_TRIGGER)
             + struct.pack(
                 "<QIBQBB",
                 msg.cl_ord_id,
@@ -620,7 +636,7 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
             + encode_ticks128(msg.level)
             + struct.pack("<B", msg.ord_type)
             + encode_ticks128(msg.price)
-            + struct.pack("<BBQ", msg.tif, 1 if msg.reduce_only else 0, msg.oco)
+            + struct.pack("<BBQB", msg.tif, 1 if msg.reduce_only else 0, msg.oco, msg.position_side)
         )
     if isinstance(msg, CancelTrigger):
         return _header(8, TEMPLATE_CANCEL_TRIGGER) + struct.pack("<Q", msg.cl_ord_id)
@@ -636,52 +652,75 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         )
     if isinstance(msg, OrderAccepted):
         return (
-            _header(115, TEMPLATE_ORDER_ACCEPTED)
+            _header(116, TEMPLATE_ORDER_ACCEPTED)
             + _encode_ord_hdr(msg.order)
             + struct.pack("<QI", msg.req_ref, msg.req_session)
             + encode_ticks128(msg.limit)
+            + struct.pack("<B", msg.position_side)
         )
     if isinstance(msg, OrderRejected):
         return (
-            _header(103, TEMPLATE_ORDER_REJECTED)
+            _header(104, TEMPLATE_ORDER_REJECTED)
             + _encode_ord_hdr(msg.order)
-            + struct.pack("<QIHH", msg.req_ref, msg.req_session, msg.reason, msg.sub_code)
+            + struct.pack(
+                "<QIHHB",
+                msg.req_ref,
+                msg.req_session,
+                msg.reason,
+                msg.sub_code,
+                msg.position_side,
+            )
             + encode_var_str(msg.text)
         )
     if isinstance(msg, Fill):
         return (
-            _header(136, TEMPLATE_FILL)
+            _header(137, TEMPLATE_FILL)
             + _encode_ord_hdr(msg.order)
             + struct.pack("<QB", msg.trade_id, msg.liquidity)
             + encode_ticks128(msg.price)
             + struct.pack("<Q", msg.qty)
             + encode_quanta128(msg.fee)
+            + struct.pack("<B", msg.position_side)
         )
     if isinstance(msg, OrderDone):
         return (
-            _header(89, TEMPLATE_ORDER_DONE)
+            _header(102, TEMPLATE_ORDER_DONE)
             + _encode_ord_hdr(msg.order)
-            + struct.pack("<BB", msg.terminal, msg.cancel_reason)
+            + struct.pack(
+                "<BBQIB",
+                msg.terminal,
+                msg.cancel_reason,
+                msg.req_ref,
+                msg.req_session,
+                msg.position_side,
+            )
         )
     if isinstance(msg, OrderReplaced):
         return (
-            _header(123, TEMPLATE_ORDER_REPLACED)
+            _header(124, TEMPLATE_ORDER_REPLACED)
             + _encode_ord_hdr(msg.order)
             + struct.pack("<QI", msg.req_ref, msg.req_session)
             + encode_ticks128(msg.price)
-            + struct.pack("<Q", msg.qty)
+            + struct.pack("<QB", msg.qty, msg.position_side)
         )
     if isinstance(msg, ReplaceRejected):
         return (
-            _header(103, TEMPLATE_REPLACE_REJECTED)
+            _header(104, TEMPLATE_REPLACE_REJECTED)
             + _encode_ord_hdr(msg.order)
-            + struct.pack("<QIHH", msg.req_ref, msg.req_session, msg.reason, msg.sub_code)
+            + struct.pack(
+                "<QIHHB",
+                msg.req_ref,
+                msg.req_session,
+                msg.reason,
+                msg.sub_code,
+                msg.position_side,
+            )
         )
     if isinstance(msg, CancelRejected):
         return (
-            _header(101, TEMPLATE_CANCEL_REJECTED)
+            _header(102, TEMPLATE_CANCEL_REJECTED)
             + _encode_ord_hdr(msg.order)
-            + struct.pack("<QIH", msg.req_ref, msg.req_session, msg.reason)
+            + struct.pack("<QIHB", msg.req_ref, msg.req_session, msg.reason, msg.position_side)
         )
     if isinstance(msg, EdgeReject):
         return (
@@ -708,11 +747,11 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         )
     if isinstance(msg, AdlClose):
         return (
-            _header(71, TEMPLATE_ADL_CLOSE)
+            _header(72, TEMPLATE_ADL_CLOSE)
             + _encode_rpt_hdr(msg.report)
             + struct.pack("<IBQq", msg.instrument, msg.side, msg.lots, msg.position)
             + encode_quanta128(msg.cash)
-            + struct.pack("<B", 1 if msg.at_mark else 0)
+            + struct.pack("<BB", 1 if msg.at_mark else 0, msg.position_side)
         )
     if isinstance(msg, LiquidationStatus):
         return (
@@ -724,7 +763,7 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         return _header(8, TEMPLATE_ORDER_RUN_ENDED) + struct.pack("<Q", msg.feed_seq)
     if isinstance(msg, TriggerAccepted):
         return (
-            _header(119, TEMPLATE_TRIGGER_ACCEPTED)
+            _header(120, TEMPLATE_TRIGGER_ACCEPTED)
             + _encode_rpt_hdr(msg.report)
             + struct.pack(
                 "<QIQQIBQBB",
@@ -741,7 +780,7 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
             + encode_ticks128(msg.level)
             + struct.pack("<B", msg.ord_type)
             + encode_ticks128(msg.price)
-            + struct.pack("<BBQ", msg.tif, 1 if msg.reduce_only else 0, msg.oco)
+            + struct.pack("<BBQB", msg.tif, 1 if msg.reduce_only else 0, msg.oco, msg.position_side)
         )
     if isinstance(msg, TriggerRejected):
         return (
@@ -808,7 +847,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         cl_ord_id, inst, side, qty, ord_type = struct.unpack_from("<QIBQB", buf, body)
         price = decode_ticks128(buf, body + 22)
         (tif,) = struct.unpack_from("<B", buf, body + 38)
-        if hdr.block_length >= 40:
+        if hdr.version >= 4 and hdr.block_length >= 40:
             require_bytes(buf, body, 40, "NewOrder")
             (exec_inst,) = struct.unpack_from("<B", buf, body + 39)
         else:
@@ -844,6 +883,10 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         (ord_type,) = struct.unpack_from("<B", buf, body + 39)
         price = decode_ticks128(buf, body + 40)
         tif, reduce_only, oco = struct.unpack_from("<BBQ", buf, body + 56)
+        if hdr.version >= 5 and hdr.block_length >= 67:
+            (position_side,) = struct.unpack_from("<B", buf, body + 66)
+        else:
+            position_side = 0
         return PlaceTrigger(
             cl_ord_id=cl_ord_id,
             instrument=inst,
@@ -857,6 +900,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             tif=tif,
             reduce_only=bool(reduce_only),
             oco=oco,
+            position_side=position_side,
         )
     if tid == TEMPLATE_CANCEL_TRIGGER:
         require_bytes(buf, body, 8, "CancelTrigger")
@@ -882,11 +926,25 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         order = _decode_ord_hdr(buf, body)
         req_ref, req_session = struct.unpack_from("<QI", buf, body + 87)
         limit = decode_ticks128(buf, body + 99)
-        return OrderAccepted(order=order, req_ref=req_ref, req_session=req_session, limit=limit)
+        if hdr.version >= 5 and hdr.block_length >= 116:
+            (position_side,) = struct.unpack_from("<B", buf, body + 115)
+        else:
+            position_side = 0
+        return OrderAccepted(
+            order=order,
+            req_ref=req_ref,
+            req_session=req_session,
+            limit=limit,
+            position_side=position_side,
+        )
     if tid == TEMPLATE_ORDER_REJECTED:
         require_bytes(buf, body, 103, "OrderRejected")
         order = _decode_ord_hdr(buf, body)
         req_ref, req_session, reason, sub_code = struct.unpack_from("<QIHH", buf, body + 87)
+        if hdr.version >= 5 and hdr.block_length >= 104:
+            (position_side,) = struct.unpack_from("<B", buf, body + 103)
+        else:
+            position_side = 0
         text, _ = decode_var_str(buf, after_root)
         return OrderRejected(
             order=order,
@@ -895,6 +953,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             reason=reason,
             sub_code=sub_code,
             text=text,
+            position_side=position_side,
         )
     if tid == TEMPLATE_FILL:
         require_bytes(buf, body, 136, "Fill")
@@ -903,6 +962,10 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         price = decode_ticks128(buf, body + 96)
         (qty,) = struct.unpack_from("<Q", buf, body + 112)
         fee = decode_quanta128(buf, body + 120)
+        if hdr.version >= 5 and hdr.block_length >= 137:
+            (position_side,) = struct.unpack_from("<B", buf, body + 136)
+        else:
+            position_side = 0
         return Fill(
             order=order,
             trade_id=trade_id,
@@ -910,37 +973,73 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             price=price,
             qty=qty,
             fee=fee,
+            position_side=position_side,
         )
     if tid == TEMPLATE_ORDER_DONE:
         require_bytes(buf, body, 89, "OrderDone")
         order = _decode_ord_hdr(buf, body)
         terminal, cancel_reason = struct.unpack_from("<BB", buf, body + 87)
-        return OrderDone(order=order, terminal=terminal, cancel_reason=cancel_reason)
+        if hdr.version >= 5 and hdr.block_length >= 102:
+            req_ref, req_session, position_side = struct.unpack_from("<QIB", buf, body + 89)
+        else:
+            req_ref, req_session, position_side = 0, 0, 0
+        return OrderDone(
+            order=order,
+            terminal=terminal,
+            cancel_reason=cancel_reason,
+            req_ref=req_ref,
+            req_session=req_session,
+            position_side=position_side,
+        )
     if tid == TEMPLATE_ORDER_REPLACED:
         require_bytes(buf, body, 123, "OrderReplaced")
         order = _decode_ord_hdr(buf, body)
         req_ref, req_session = struct.unpack_from("<QI", buf, body + 87)
         price = decode_ticks128(buf, body + 99)
         (qty,) = struct.unpack_from("<Q", buf, body + 115)
+        if hdr.version >= 5 and hdr.block_length >= 124:
+            (position_side,) = struct.unpack_from("<B", buf, body + 123)
+        else:
+            position_side = 0
         return OrderReplaced(
-            order=order, req_ref=req_ref, req_session=req_session, price=price, qty=qty
+            order=order,
+            req_ref=req_ref,
+            req_session=req_session,
+            price=price,
+            qty=qty,
+            position_side=position_side,
         )
     if tid == TEMPLATE_REPLACE_REJECTED:
         require_bytes(buf, body, 103, "ReplaceRejected")
         order = _decode_ord_hdr(buf, body)
         req_ref, req_session, reason, sub_code = struct.unpack_from("<QIHH", buf, body + 87)
+        if hdr.version >= 5 and hdr.block_length >= 104:
+            (position_side,) = struct.unpack_from("<B", buf, body + 103)
+        else:
+            position_side = 0
         return ReplaceRejected(
             order=order,
             req_ref=req_ref,
             req_session=req_session,
             reason=reason,
             sub_code=sub_code,
+            position_side=position_side,
         )
     if tid == TEMPLATE_CANCEL_REJECTED:
         require_bytes(buf, body, 101, "CancelRejected")
         order = _decode_ord_hdr(buf, body)
         req_ref, req_session, reason = struct.unpack_from("<QIH", buf, body + 87)
-        return CancelRejected(order=order, req_ref=req_ref, req_session=req_session, reason=reason)
+        if hdr.version >= 5 and hdr.block_length >= 102:
+            (position_side,) = struct.unpack_from("<B", buf, body + 101)
+        else:
+            position_side = 0
+        return CancelRejected(
+            order=order,
+            req_ref=req_ref,
+            req_session=req_session,
+            reason=reason,
+            position_side=position_side,
+        )
     if tid == TEMPLATE_EDGE_REJECT:
         require_bytes(buf, body, 28, "EdgeReject")
         ref_t, req_ref, cl_ord_id, order_id, reason = struct.unpack_from("<HQQQH", buf, body)
@@ -972,6 +1071,10 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         inst, side, lots, pos = struct.unpack_from("<IBQq", buf, body + 33)
         cash = decode_quanta128(buf, body + 54)
         (at_mark,) = struct.unpack_from("<B", buf, body + 70)
+        if hdr.version >= 5 and hdr.block_length >= 72:
+            (position_side,) = struct.unpack_from("<B", buf, body + 71)
+        else:
+            position_side = 0
         return AdlClose(
             report=rpt,
             instrument=inst,
@@ -980,6 +1083,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             position=pos,
             cash=cash,
             at_mark=bool(at_mark),
+            position_side=position_side,
         )
     if tid == TEMPLATE_LIQUIDATION_STATUS:
         require_bytes(buf, body, 35, "LiquidationStatus")
@@ -1000,6 +1104,10 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         (ord_type,) = struct.unpack_from("<B", buf, body + 92)
         price = decode_ticks128(buf, body + 93)
         tif, reduce_only, oco = struct.unpack_from("<BBQ", buf, body + 109)
+        if hdr.version >= 5 and hdr.block_length >= 120:
+            (position_side,) = struct.unpack_from("<B", buf, body + 119)
+        else:
+            position_side = 0
         return TriggerAccepted(
             report=rpt,
             req_ref=req_ref,
@@ -1017,6 +1125,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             tif=tif,
             reduce_only=bool(reduce_only),
             oco=oco,
+            position_side=position_side,
         )
     if tid == TEMPLATE_TRIGGER_REJECTED:
         require_bytes(buf, body, 54, "TriggerRejected")
@@ -1323,8 +1432,19 @@ class SbeOeClient:
         price: int,
         tif: Tif | int,
         exec_inst: int = 0,
+        position_side: PositionSide | int | None = None,
     ) -> int:
         """Send ``NewOrder (101)``."""
+        combined_exec_inst = exec_inst
+        if position_side is not None:
+            if isinstance(position_side, PositionSide):
+                combined_exec_inst |= position_side.to_exec_inst_bit()
+            else:
+                parsed_side = PositionSide.from_sbe(int(position_side))
+                if parsed_side is not None:
+                    combined_exec_inst |= parsed_side.to_exec_inst_bit()
+        if (combined_exec_inst & EXEC_INST_LONG_LEG) and (combined_exec_inst & EXEC_INST_SHORT_LEG):
+            raise CodecError("sbe NewOrder execInst cannot set both long and short leg bits")
         return await self.send_app_message(
             NewOrder(
                 cl_ord_id=cl_ord_id,
@@ -1334,7 +1454,7 @@ class SbeOeClient:
                 ord_type=int(ord_type),
                 price=price,
                 tif=int(tif),
-                exec_inst=exec_inst,
+                exec_inst=combined_exec_inst,
             )
         )
 
@@ -1389,12 +1509,20 @@ class SbeOeClient:
         tif: Tif | int,
         reduce_only: bool = False,
         oco: int = 0,
+        position_side: PositionSide | int | None = None,
     ) -> int:
         """Send ``PlaceTrigger (105)``.
 
         ``oco`` is a shared OCO group identifier across linked legs (``0`` if none),
         not a partner ``cl_ord_id``. Manually cancelling one leg does not cancel sibling legs.
         """
+        if position_side is None:
+            sbe_pos_side = 0
+        elif isinstance(position_side, PositionSide):
+            sbe_pos_side = position_side.to_sbe()
+        else:
+            PositionSide.from_sbe(int(position_side))
+            sbe_pos_side = int(position_side)
         return await self.send_app_message(
             PlaceTrigger(
                 cl_ord_id=cl_ord_id,
@@ -1409,6 +1537,7 @@ class SbeOeClient:
                 tif=int(tif),
                 reduce_only=reduce_only,
                 oco=oco,
+                position_side=sbe_pos_side,
             )
         )
 
