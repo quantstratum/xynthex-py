@@ -9,11 +9,11 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, NoReturn, Self
+from typing import TYPE_CHECKING, Literal, NoReturn, Self
 
 from xynthex._stream import abort_writer, close_writer, compute_read_timeout, write_and_drain
 from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
-from xynthex.types import DEFAULT_FIX_HOST, DEFAULT_FIX_PORT, U64_MAX
+from xynthex.types import DEFAULT_FIX_HOST, DEFAULT_FIX_PORT, U64_MAX, PositionSide
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -169,6 +169,8 @@ class FixExecutionReport:
     price: Decimal | None
     text: str | None
     oco_group: int | None = None
+    position_effect: str | None = None
+    position_side: PositionSide | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +365,11 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
     if mt == "3":
         return FixReject(raw=msg, ref_seq_num=msg.get_int(45), text=msg.get(58))
     if mt == "8":
+        side = msg.get(54)
+        position_effect = msg.get(77)
+        position_side: PositionSide | None = None
+        if position_effect in ("O", "C") and side in ("1", "2"):
+            position_side = PositionSide.from_fix_position_effect(side, position_effect)
         return FixExecutionReport(
             raw=msg,
             order_id=msg.get(37),
@@ -371,7 +378,7 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
             exec_type=msg.get(150),
             ord_status=msg.get(39),
             symbol=msg.get(55),
-            side=msg.get(54),
+            side=side,
             leaves_qty=msg.get_int(151),
             cum_qty=msg.get_int(14),
             last_qty=msg.get_int(32),
@@ -379,6 +386,8 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
             price=msg.get_decimal(44),
             text=msg.get(58),
             oco_group=msg.get_int(20021),
+            position_effect=position_effect,
+            position_side=position_side,
         )
     if mt == "r":
         return FixMassCancelReport(
@@ -713,6 +722,7 @@ class FixClient:
         stop_px: Decimal | int | None = None,
         time_in_force: str | None = None,
         exec_inst: str | None = None,
+        position_side: PositionSide | Literal["long", "short"] | None = None,
         trigger_source: str | None = None,
         oco_group: int | None = None,
         account: str | None = None,
@@ -722,11 +732,22 @@ class FixClient:
 
         ``oco_group`` (tag 20021) is a shared OCO group identifier across linked legs
         (``0`` or ``None`` if none), not a partner ``cl_ord_id``.
+        When ``position_side`` is given, emits ``PositionEffect (77)`` (``O`` or ``C``)
+        computed from ``side`` and ``position_side``; omits tag ``77`` when ``None``.
         """
         if symbol is None and security_id is None:
             raise CodecError("new_order_single requires symbol (55) and/or security_id (48)")
         if oco_group is not None and not (0 <= oco_group <= U64_MAX):
             raise CodecError(f"fix OcoGroup (20021) must be in 0..={U64_MAX}, got {oco_group}")
+        position_effect: str | None = None
+        if position_side is not None:
+            if isinstance(position_side, PositionSide):
+                pos_side = position_side
+            elif position_side in ("long", "short"):
+                pos_side = PositionSide(position_side)
+            else:
+                raise CodecError(f"invalid fix position_side: {position_side!r}")
+            position_effect = pos_side.to_fix_position_effect(side)
         fields: list[tuple[int, str]] = [(11, format_fix_cl_ord_id(cl_ord_id))]
         if account is not None:
             fields.append((1, account))
@@ -747,6 +768,8 @@ class FixClient:
             fields.append((59, time_in_force))
         if exec_inst is not None:
             fields.append((18, exec_inst))
+        if position_effect is not None:
+            fields.append((77, position_effect))
         if trigger_source is not None:
             fields.append((20019, trigger_source))
         if oco_group is not None:

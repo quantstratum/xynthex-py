@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.62-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.62)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.76-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.76)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,6 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.9.x` | `1.2.76` | `1.2.76` (25 trading + 12 auth paths + Hedge Mode) | `22617` v5 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`77`/`20021` |
 | `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 12 auth paths + Phase 2 composite actions) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -45,8 +46,8 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
   - **REST API** (`RestClient`): Market data, run history (`run`, `runs(before=..., limit=...)`), instrument definitions, order books, trades, OHLCV candles, index series, marks, funding, equity, account summary (`account`, including `AccountAnswer.previousRun`, `SettledRow.atRunStart`, and `ClosedTotals` via `collateral.closed`), paginated & filtered positions with optional Greeks (`positions`, `position`), full order entry (`place_order(instrument=..., symbol=...)`, `orders`, `order_by_id`, `replace_order_by_id`, `cancel_order_by_id`, `order_by_client_id`, `replace_order_by_client_id`, `cancel_order_by_client_id`, `mass_cancel_orders`), conditional triggers (`place_trigger`, `cancel_trigger`), fills (`fills(from_seq=..., limit=..., adl=..., run_id=...)`), session management (`session`, `close_session`), and public `/auth/config` discovery.
   - **WebSocket** (`WsClient`): Multiplexed JSON streaming over WSS for L2 book snapshots and deltas, trades, reference data, definitions, account updates (including `ClosedTotals` via `collateral.closed` on `collateral` and `accountSnapshot`), session takeover (`open_session(..., takeover=True)` / `sessionClosed` `"takenOver"`), order entry (including `postOnly` and `reduceOnly`), mass cancel (`massCancel`, `massCancelReport`, `massCancelRejected`), conditional triggers, and report replay.
   - **FIX 4.4 Order Entry** (`FixClient`): Full tag-value codec and async TLS client with dynamic `SenderCompID` (`ACC<account_id>`), `HeartBtInt (108)` validation, cancel-on-disconnect (`20001`), order entry/cancel/replace with `ExecInst (18)` (`"6"`, `"E"`, `"6 E"`) and `OcoGroup (20021)`, mass cancel (`OrderMassCancelRequest (q)` and `OrderMassCancelReport (r)`), security list, and account report replay (`U1`/`U2`).
-  - **SBE Order Entry / FIXP** (`SbeOeClient`): Low-latency binary order management over TLS using 6-byte big-endian SOFH (`0xEB50`), FIXP session layer (Schema `2748` v0, Templates `1..18`), and SBE-OE application messages (Schema `22617` v4, Templates `100..130`, including `NewOrder.exec_inst`, `MassCancel (107)`, and `MassCancelReport (130)`).
-  - **SBE Market Data** (`SbeMdClient`): Low-latency binary market-data feed over TLS using 4-byte little-endian length-prefixed framing and SBE-MD messages (Schema `22617` v4, Templates `1..24`).
+  - **SBE Order Entry / FIXP** (`SbeOeClient`): Low-latency binary order management over TLS using 6-byte big-endian SOFH (`0xEB50`), FIXP session layer (Schema `2748` v0, Templates `1..18`), and SBE-OE application messages (Schema `22617` v5, Templates `100..130`, including `NewOrder.exec_inst` hedge-leg bits, `positionSide` on v5 triggers/reports, `MassCancel (107)`, and `MassCancelReport (130)`).
+  - **SBE Market Data** (`SbeMdClient`): Low-latency binary market-data feed over TLS using 4-byte little-endian length-prefixed framing and SBE-MD messages (Schema `22617` v5, Templates `1..24`).
 - **Exact `int`, `Decimal`, and `Dec128` Numeric Model**:
   - Zero binary floating-point loss anywhere on the wire or in client state.
   - JSON decoders in REST and WebSocket parse decimal numbers directly with `parse_float=Decimal`, while `u64`/`u128` identifiers, ticks, and lots are serialized as exact strings.
@@ -56,7 +57,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
   - Ships with `py.typed` and passes `mypy --strict` (`disallow_any_generics`, `no_implicit_reexport`, `warn_unreachable`, `warn_unused_ignores`).
   - Typed dataclasses for FIX messages, FIXP session frames, SBE-MD feed events, SBE-OE order/trigger reports, and `AuthConfig`.
 - **Unified S1 Reason Codes, Cancel Reasons & Exception Hierarchy**:
-  - Complete `ReasonCode` (`IntEnum`) covering all 35 Xynthex S1 reason codes (`0..34`, including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, and `ReasonCode.UNKNOWN_POSITION`) with canonical PascalCase `.wire_name` lookup.
+  - Complete `ReasonCode` (`IntEnum`) covering all 36 Xynthex S1 reason codes (`0..35`, including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, `ReasonCode.UNKNOWN_POSITION`, and `ReasonCode.POSITION_SIDE`) with canonical PascalCase `.wire_name` lookup.
   - Complete `CancelReason` (`IntEnum`, `0..12`, including `CancelReason.EXPIRED` and `CancelReason.PRICE_BAND`).
   - Clean exception hierarchy rooted at `XynthexError`: `ApiError` (with optional `param`, `detail`, and `retry_after` fields), `AuthError` (with `status_code`, `message`, and optional `retry_after`), `ProtocolError`, `SessionError`, `HeartbeatTimeoutError` (subclass of `SessionError`), and `CodecError`.
 - **Minimal Runtime Dependencies**:
@@ -150,8 +151,8 @@ Important trigger and OCO rules:
 | **REST API** | `https://xynthex.quantstratum.com/api/v1/*` | HTTPS JSON (`httpx.AsyncClient`) | `Authorization: Bearer <token>` (`/status` & `/openapi.json` public) | Standard HTTP |
 | **WebSocket** | `wss://xynthex.quantstratum.com/ws` | WSS UTF-8 JSON (`websockets`) | `hello` frame with `token` within 5 s | `65,536` B client frame |
 | **FIX 4.4** | `xynthex.quantstratum.com:9878` | FIX 4.4 over TLS (`SOH` `0x01`, tags `8`/`9`/`10`) | `SenderCompID=ACC<id>`, `Username (553)=<id>`, `Password (554)=<token>` | `BodyLength (9)` framed |
-| **SBE Order Entry** | `xynthex.quantstratum.com:9879` | TLS + 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v4) | SBE `Credentials (100)` inside FIXP `Negotiate` & `Establish` | `4,096` B SOFH frame |
-| **SBE Market Data** | `xynthex.quantstratum.com:9880` | TLS + 4B LE length prefix + SBE (`22617` v4) | `MdLogon (1)` with `token` within 5 s | `65,536` B payload |
+| **SBE Order Entry** | `xynthex.quantstratum.com:9879` | TLS + 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v5) | SBE `Credentials (100)` inside FIXP `Negotiate` & `Establish` | `4,096` B SOFH frame |
+| **SBE Market Data** | `xynthex.quantstratum.com:9880` | TLS + 4B LE length prefix + SBE (`22617` v5) | `MdLogon (1)` with `token` within 5 s | `65,536` B payload |
 
 ## Exact Units & Wire Numeric Model
 
@@ -318,6 +319,48 @@ async def main() -> None:
         first_id = int(instruments["instruments"][0]["instrument"])
         book = await client.book(first_id)
         print(config.fix_endpoint, status["phase"], len(book["book"]["levels"]))
+
+
+asyncio.run(main())
+```
+
+### Hedge Mode
+
+Accounts default to `oneWay` (one net position per instrument) and can switch to `hedge` mode (simultaneous `long` and `short` legs per derivative) when no derivative position, live derivative order, or open derivative trigger exists. Switching while blocked raises `ApiError` with HTTP `409` and a typed `position_mode_reject_reason` (`PositionModeRejectReason.OPEN_POSITION`, `LIVE_ORDER`, `OPEN_TRIGGER`, or `UNKNOWN_ACCOUNT`).
+
+```python
+import asyncio
+from xynthex import ApiError, PositionMode, PositionSide, RestClient, RestTrading
+
+
+async def main() -> None:
+    async with RestClient(token="your-api-token") as rest:
+        try:
+            await rest.set_position_mode(PositionMode.HEDGE)
+        except ApiError as exc:
+            print("cannot switch mode:", exc.position_mode_reject_reason)
+            return
+
+        await rest.place_order(
+            cl_ord_id=501,
+            symbol="XYZ-PERP",
+            side="buy",
+            qty=2,
+            ord_type="market",
+            position_side=PositionSide.LONG,
+        )
+        await rest.place_order(
+            cl_ord_id=502,
+            symbol="XYZ-PERP",
+            side="sell",
+            qty=1,
+            ord_type="market",
+            position_side=PositionSide.SHORT,
+        )
+
+        trading = RestTrading(rest, start_cl_ord_id=600)
+        closed = await trading.close_all_positions()
+        print("closed legs:", [(s.ticket.side, s.ticket.position_side) for s in closed.sent])
 
 
 asyncio.run(main())

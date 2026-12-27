@@ -13,7 +13,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from xynthex.errors import CodecError, ProtocolError, SessionError
-from xynthex.types import DEFAULT_WS_URL
+from xynthex.types import DEFAULT_WS_URL, PositionMode, PositionSide
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -31,6 +31,8 @@ type WsTriggerTif = Literal["gtc", "ioc", "fok", ""]
 type WsOrderBy = Literal["orderId", "clOrdId"]
 type WsTriggerSource = Literal["last", "mark", "index"]
 type WsTriggerOp = Literal["atOrAbove", "atOrBelow"]
+type WsPositionMode = Literal["oneWay", "hedge"]
+type WsPositionSide = Literal["long", "short"]
 
 WS_PROTOCOL_VERSION: int = 1
 WS_MAX_CLIENT_FRAME_BYTES: int = 65_536
@@ -46,6 +48,22 @@ def _u128_str(value: int, field: str) -> str:
     if value < 0:
         raise CodecError(f"ws field {field} must be non-negative, got {value}")
     return str(value)
+
+
+def _position_mode_str(mode: PositionMode | WsPositionMode) -> str:
+    if isinstance(mode, PositionMode):
+        return mode.value
+    if mode in ("oneWay", "hedge"):
+        return mode
+    raise CodecError(f"invalid ws position mode: {mode!r} (expected 'oneWay' or 'hedge')")
+
+
+def _position_side_str(position_side: PositionSide | WsPositionSide) -> str:
+    if isinstance(position_side, PositionSide):
+        return position_side.value
+    if position_side in ("long", "short"):
+        return position_side
+    raise CodecError(f"invalid ws positionSide: {position_side!r} (expected 'long' or 'short')")
 
 
 def build_hello(*, token: str, protocol: int = WS_PROTOCOL_VERSION) -> WsFrame:
@@ -101,6 +119,19 @@ def build_close_session() -> WsFrame:
     return {"type": "closeSession"}
 
 
+def build_set_position_mode(
+    *,
+    req_id: int,
+    mode: PositionMode | WsPositionMode,
+) -> WsFrame:
+    """Build a ``setPositionMode`` client frame."""
+    return {
+        "type": "setPositionMode",
+        "reqId": _u64_str(req_id, "reqId"),
+        "mode": _position_mode_str(mode),
+    }
+
+
 def build_new_order(
     *,
     req_id: int,
@@ -113,6 +144,7 @@ def build_new_order(
     tif: WsTif,
     post_only: bool = False,
     reduce_only: bool = False,
+    position_side: PositionSide | WsPositionSide | None = None,
 ) -> WsFrame:
     """Build a ``newOrder`` client frame."""
     frame: WsFrame = {
@@ -130,6 +162,8 @@ def build_new_order(
         frame["postOnly"] = True
     if reduce_only:
         frame["reduceOnly"] = True
+    if position_side is not None:
+        frame["positionSide"] = _position_side_str(position_side)
     return frame
 
 
@@ -216,6 +250,7 @@ def build_place_trigger(
     tif: WsTriggerTif,
     reduce_only: bool = False,
     oco: int = 0,
+    position_side: PositionSide | WsPositionSide | None = None,
 ) -> WsFrame:
     """Build a ``placeTrigger`` client frame.
 
@@ -223,7 +258,7 @@ def build_place_trigger(
     ``oco`` is a shared OCO group identifier across linked legs (``0`` if none), not a
     partner ``clOrdId``. Manually cancelling one leg does not cancel sibling legs.
     """
-    return {
+    frame: WsFrame = {
         "type": "placeTrigger",
         "reqId": _u64_str(req_id, "reqId"),
         "clOrdId": _u64_str(cl_ord_id, "clOrdId"),
@@ -239,6 +274,9 @@ def build_place_trigger(
         "reduceOnly": reduce_only,
         "oco": _u64_str(oco, "oco"),
     }
+    if position_side is not None:
+        frame["positionSide"] = _position_side_str(position_side)
+    return frame
 
 
 def build_cancel_trigger(*, req_id: int, cl_ord_id: int) -> WsFrame:
@@ -374,6 +412,15 @@ class WsClient:
         """Send a ``closeSession`` frame."""
         await self.send_frame(build_close_session())
 
+    async def set_position_mode(
+        self,
+        *,
+        req_id: int,
+        mode: PositionMode | WsPositionMode,
+    ) -> None:
+        """Send a ``setPositionMode`` frame."""
+        await self.send_frame(build_set_position_mode(req_id=req_id, mode=mode))
+
     async def new_order(
         self,
         *,
@@ -387,6 +434,7 @@ class WsClient:
         tif: WsTif,
         post_only: bool = False,
         reduce_only: bool = False,
+        position_side: PositionSide | WsPositionSide | None = None,
     ) -> None:
         """Send a ``newOrder`` frame."""
         await self.send_frame(
@@ -401,6 +449,7 @@ class WsClient:
                 tif=tif,
                 post_only=post_only,
                 reduce_only=reduce_only,
+                position_side=position_side,
             )
         )
 
@@ -477,6 +526,7 @@ class WsClient:
         tif: WsTriggerTif,
         reduce_only: bool = False,
         oco: int = 0,
+        position_side: PositionSide | WsPositionSide | None = None,
     ) -> None:
         """Send a ``placeTrigger`` frame.
 
@@ -498,6 +548,7 @@ class WsClient:
                 tif=tif,
                 reduce_only=reduce_only,
                 oco=oco,
+                position_side=position_side,
             )
         )
 

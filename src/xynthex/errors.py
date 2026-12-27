@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from xynthex.types import PositionModeRejectReason
+
 
 class XynthexError(Exception):
     """Base exception for all Xynthex client errors."""
@@ -42,6 +47,15 @@ class ApiError(XynthexError):
         if detail is not None:
             suffix += f" - {detail}"
         super().__init__(f"rest api error {status_code}{location}: {reason}{suffix}")
+
+    @property
+    def position_mode_reject_reason(self) -> PositionModeRejectReason | None:
+        """Return typed 409 position-mode rejection reason if applicable."""
+        if self.status_code != 409:
+            return None
+        from xynthex.types import PositionModeRejectReason
+
+        return PositionModeRejectReason.parse(self.reason)
 
 
 class AuthError(XynthexError):

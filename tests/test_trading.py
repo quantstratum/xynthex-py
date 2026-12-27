@@ -1209,3 +1209,131 @@ async def test_ws_cancel_all_orders_timeout_records_failure_and_continues() -> N
 
     await _run_ws_test(server_handler, client_fn, reply_timeout=0.1)
     assert [f["orderId"] for f in received] == ["201", "202"]
+
+
+def test_hedge_mode_plan_close_both_legs_and_tp_sl_propagation() -> None:
+    from xynthex.types import PositionSide
+
+    perp = InstrumentMeta(instrument=1, symbol="XYZ-PERP", kind="Perpetual", max_qty=100)
+    long_leg = PositionInfo(
+        instrument=1, lots=5, position_side=PositionSide.LONG, position_id="1:long"
+    )
+    short_leg = PositionInfo(
+        instrument=1, lots=-3, position_side=PositionSide.SHORT, position_id="1:short"
+    )
+    assert long_leg.key == (1, PositionSide.LONG)
+    assert short_leg.key == (1, PositionSide.SHORT)
+    assert long_leg.key != short_leg.key
+
+    plan = plan_close_all([long_leg, short_leg], [perp])
+    assert len(plan.tickets) == 2
+    assert plan.skipped == ()
+    assert plan.tickets[0].side == "sell"
+    assert plan.tickets[0].qty == 5
+    assert plan.tickets[0].position_side is PositionSide.LONG
+    assert plan.tickets[1].side == "buy"
+    assert plan.tickets[1].qty == 3
+    assert plan.tickets[1].position_side is PositionSide.SHORT
+
+    # Filter to short leg only.
+    short_only = plan_close_all([long_leg, short_leg], [perp], position_side_filter="short")
+    assert len(short_only.tickets) == 1
+    assert short_only.tickets[0].position_side is PositionSide.SHORT
+
+    # TP/SL tickets propagate position_side on both legs.
+    long_tpsl = build_tp_sl_tickets(
+        TpSlRequest(
+            instrument=1,
+            position_lots=5,
+            tp_level=11_000,
+            sl_level=9_000,
+            position_side=PositionSide.LONG,
+        )
+    )
+    assert all(t.position_side is PositionSide.LONG for t in long_tpsl)
+    short_tpsl = build_tp_sl_tickets(
+        TpSlRequest(
+            instrument=1,
+            position_lots=-3,
+            tp_level=9_000,
+            sl_level=11_000,
+            position_side=PositionSide.SHORT,
+        )
+    )
+    assert all(t.position_side is PositionSide.SHORT for t in short_tpsl)
+
+
+async def test_rest_trading_hedge_mode_close_specific_leg_and_tp_sl() -> None:
+    from xynthex.types import PositionSide
+
+    posted_orders: list[dict[str, Any]] = []
+    posted_triggers: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/positions":
+            return httpx.Response(
+                200,
+                json={
+                    "positions": [
+                        {
+                            "positionId": "1:long",
+                            "instrument": 1,
+                            "positionSide": "long",
+                            "lots": "5",
+                        },
+                        {
+                            "positionId": "1:short",
+                            "instrument": 1,
+                            "positionSide": "short",
+                            "lots": "-3",
+                        },
+                    ],
+                    "next": None,
+                },
+            )
+        if request.url.path == "/api/v1/instruments/1":
+            return httpx.Response(
+                200,
+                json={
+                    "instrument": {
+                        "instrument": 1,
+                        "symbol": "XYZ-PERP",
+                        "kind": "Perpetual",
+                        "minQty": "1",
+                        "maxQty": "100",
+                    }
+                },
+            )
+        if request.url.path == "/api/v1/orders" and request.method == "POST":
+            posted_orders.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"outcome": "accepted", "reports": []})
+        if request.url.path == "/api/v1/triggers" and request.method == "POST":
+            posted_triggers.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"outcome": "accepted", "reports": []})
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as rest:
+        trading = RestTrading(rest, start_cl_ord_id=10)
+        # Ambiguous close without position_side raises CodecError when both legs are open.
+        with pytest.raises(CodecError, match="multiple hedge legs"):
+            await trading.close_position(1)
+
+        # Closing specifically the short leg sends buy + positionSide="short".
+        res = await trading.close_position(1, position_side=PositionSide.SHORT)
+        assert len(res.sent) == 1
+        assert posted_orders[0]["side"] == "buy"
+        assert posted_orders[0]["qty"] == "3"
+        assert posted_orders[0]["positionSide"] == "short"
+
+        # TP/SL propagates positionSide="long".
+        tpsl = await trading.place_tp_sl(
+            TpSlRequest(
+                instrument=1,
+                position_lots=5,
+                tp_level=12_000,
+                sl_level=8_000,
+                position_side=PositionSide.LONG,
+            )
+        )
+        assert len(tpsl.placed) == 2
+        assert all(t["positionSide"] == "long" for t in posted_triggers)

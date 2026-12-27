@@ -719,3 +719,99 @@ async def test_fix_tls_repeated_cancelled_reads_detect_silent_cut(
                     await client.heartbeat()
         finally:
             keep_open.set()
+
+
+async def test_fix_position_effect_tag_77_encode_and_decode() -> None:
+    from xynthex.types import PositionSide
+
+    seen_orders: list[tuple[str | None, str | None, str | None]] = []
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        frame = await read_fix_frame(reader)
+        assert decode_fix_message(frame).msg_type == "A"
+        writer.write(
+            encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "30"), (20017, "6"), (20018, "0.001")],
+            )
+        )
+        await writer.drain()
+
+        for seq in range(2, 7):
+            order_raw = await read_fix_frame(reader)
+            order = decode_fix_message(order_raw)
+            assert order.msg_type == "D"
+            seen_orders.append((order.get(11), order.get(54), order.get(77)))
+            reply_fields: list[tuple[int, str]] = [
+                (37, f"ORD{seq}"),
+                (11, order.get(11) or ""),
+                (17, f"EX{seq}"),
+                (150, "0"),
+                (39, "0"),
+                (55, "XYZ-PERP"),
+                (54, order.get(54) or "1"),
+                (151, "1"),
+                (14, "0"),
+            ]
+            if order.get(77) is not None:
+                reply_fields.append((77, order.get(77) or ""))
+            writer.write(
+                encode_fix_message(
+                    msg_type="8",
+                    seq_num=seq,
+                    sender_comp_id="XYNTHEX",
+                    target_comp_id="ACC7",
+                    body_fields=reply_fields,
+                )
+            )
+            await writer.drain()
+
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as client,
+    ):
+        await client.logon(heartbeat_int=30)
+
+        cases: list[tuple[int, str, PositionSide | None, str | None]] = [
+            (201, "1", PositionSide.LONG, "O"),
+            (202, "1", PositionSide.SHORT, "C"),
+            (203, "2", PositionSide.LONG, "C"),
+            (204, "2", PositionSide.SHORT, "O"),
+            (205, "1", None, None),
+        ]
+        for cl_ord_id, side, pos_side, expected_77 in cases:
+            await client.new_order_single(
+                cl_ord_id=cl_ord_id,
+                symbol="XYZ-PERP",
+                side=side,
+                order_qty=1,
+                ord_type="2",
+                price=Decimal("100.0"),
+                position_side=pos_side,
+            )
+            rpt = await client.read_parsed_message()
+            assert isinstance(rpt, FixExecutionReport)
+            assert rpt.position_effect == expected_77
+            assert rpt.position_side is pos_side
+
+    assert seen_orders == [
+        ("201", "1", "O"),
+        ("202", "1", "C"),
+        ("203", "2", "C"),
+        ("204", "2", "O"),
+        ("205", "1", None),
+    ]
