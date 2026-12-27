@@ -57,7 +57,9 @@ def _parse_retry_after(response: httpx.Response) -> int | None:
     return None
 
 
-def _extract_error_info(response: httpx.Response) -> tuple[str, str | None, str | None]:
+def _extract_error_info(
+    response: httpx.Response,
+) -> tuple[str, str | None, str | None, str | None, int | None]:
     try:
         payload = json.loads(response.content.decode("utf-8"))
         if isinstance(payload, dict) and isinstance(payload.get("reason"), str):
@@ -65,11 +67,22 @@ def _extract_error_info(response: httpx.Response) -> tuple[str, str | None, str 
             raw_detail = payload.get("detail")
             param = raw_param if isinstance(raw_param, str) else None
             detail = raw_detail if isinstance(raw_detail, str) else None
-            return str(payload["reason"]), param, detail
+            report_text: str | None = None
+            sub_code: int | None = None
+            raw_reports = payload.get("reports")
+            if isinstance(raw_reports, list) and raw_reports and isinstance(raw_reports[0], dict):
+                first_report = raw_reports[0]
+                raw_text = first_report.get("text")
+                if isinstance(raw_text, str) and raw_text:
+                    report_text = raw_text
+                raw_sub_code = first_report.get("subCode")
+                if isinstance(raw_sub_code, int) and not isinstance(raw_sub_code, bool):
+                    sub_code = raw_sub_code
+            return str(payload["reason"]), param, detail, report_text, sub_code
     except (UnicodeDecodeError, json.JSONDecodeError):
         pass
     text = response.text.strip()
-    return (text if text else f"http {response.status_code}"), None, None
+    return (text if text else f"http {response.status_code}"), None, None, None, None
 
 
 class RestClient:
@@ -130,7 +143,7 @@ class RestClient:
             headers=self._headers(authenticated=authenticated),
         )
         if response.status_code >= 400:
-            reason, param, detail = _extract_error_info(response)
+            reason, param, detail, text, sub_code = _extract_error_info(response)
             raise ApiError(
                 status_code=response.status_code,
                 reason=reason,
@@ -138,6 +151,8 @@ class RestClient:
                 param=param,
                 detail=detail,
                 retry_after=_parse_retry_after(response),
+                text=text,
+                sub_code=sub_code,
             )
         return _decode_json_object(response.content, path)
 

@@ -559,3 +559,119 @@ async def test_rest_client_error_without_retry_after_sets_none() -> None:
         with pytest.raises(ApiError) as exc_info:
             await client.orders()
     assert exc_info.value.retry_after is None
+
+
+async def test_rest_client_book_refused_exposes_report_text_and_sub_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json={
+                "outcome": "rejected",
+                "reason": "BookRefused",
+                "reports": [
+                    {
+                        "type": "orderRejected",
+                        "reason": "BookRefused",
+                        "subCode": 13,
+                        "text": "InsufficientLiquidity",
+                    }
+                ],
+            },
+        )
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as exc_info:
+            await client.place_order(
+                cl_ord_id=101,
+                instrument=1,
+                side="buy",
+                qty=10,
+                ord_type="market",
+            )
+    err = exc_info.value
+    assert err.status_code == 422
+    assert err.reason == "BookRefused"
+    assert err.text == "InsufficientLiquidity"
+    assert err.sub_code == 13
+    assert "InsufficientLiquidity" in str(err)
+    assert str(err) == "rest api error 422 on /api/v1/orders: BookRefused (InsufficientLiquidity)"
+
+
+async def test_rest_client_book_refused_self_trade_prevention() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json={
+                "outcome": "rejected",
+                "reason": "BookRefused",
+                "reports": [
+                    {
+                        "type": "orderRejected",
+                        "reason": "BookRefused",
+                        "subCode": 7,
+                        "text": "SelfTradePrevention",
+                    }
+                ],
+            },
+        )
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as exc_info:
+            await client.place_order(
+                cl_ord_id=102,
+                instrument=1,
+                side="sell",
+                qty=5,
+                ord_type="limit",
+                price=10_000,
+                tif="gtc",
+            )
+    err = exc_info.value
+    assert err.status_code == 422
+    assert err.reason == "BookRefused"
+    assert err.text == "SelfTradePrevention"
+    assert err.sub_code == 7
+    assert "SelfTradePrevention" in str(err)
+
+
+async def test_rest_client_error_without_reports_sets_text_and_sub_code_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/orders":
+            return httpx.Response(
+                422,
+                json={
+                    "outcome": "rejected",
+                    "reason": "BookRefused",
+                    "reports": [
+                        {
+                            "type": "orderRejected",
+                            "reason": "BookRefused",
+                            "subCode": True,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"reason": "UnknownInstrument:999"})
+
+    async with RestClient(token="tok", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ApiError) as plain_exc:
+            await client.instrument(999)
+        plain_err = plain_exc.value
+        assert plain_err.text is None
+        assert plain_err.sub_code is None
+        assert (
+            str(plain_err) == "rest api error 404 on /api/v1/instruments/999: UnknownInstrument:999"
+        )
+
+        with pytest.raises(ApiError) as bool_exc:
+            await client.place_order(
+                cl_ord_id=103,
+                instrument=1,
+                side="buy",
+                qty=1,
+                ord_type="market",
+            )
+        bool_err = bool_exc.value
+        assert bool_err.text is None
+        assert bool_err.sub_code is None
+        assert str(bool_err) == "rest api error 422 on /api/v1/orders: BookRefused"
