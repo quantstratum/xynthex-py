@@ -76,13 +76,20 @@ def build_subscribe(
     req_id: int,
     scope: WsSubscribeScope,
     instruments: Sequence[int] | None = None,
+    greeks: bool = False,
 ) -> WsFrame:
-    """Build a ``subscribe`` client frame (omitting ``instruments`` for non-instrument scopes)."""
+    """Build a ``subscribe`` client frame (omitting ``instruments`` for non-instrument scopes).
+
+    ``greeks`` is omitted from the wire frame unless ``True`` so pre-1.2.80 servers and callers
+    with Greeks disabled receive the exact legacy payload.
+    """
     frame: WsFrame = {"type": "subscribe", "id": req_id, "scope": scope}
     if scope == "instruments":
         if instruments is None:
             raise CodecError("subscribe with scope='instruments' requires instruments list")
         frame["instruments"] = list(instruments)
+    if greeks:
+        frame["greeks"] = True
     return frame
 
 
@@ -382,9 +389,12 @@ class WsClient:
         req_id: int,
         scope: WsSubscribeScope,
         instruments: Sequence[int] | None = None,
+        greeks: bool = False,
     ) -> None:
         """Send a ``subscribe`` frame."""
-        await self.send_frame(build_subscribe(req_id=req_id, scope=scope, instruments=instruments))
+        await self.send_frame(
+            build_subscribe(req_id=req_id, scope=scope, instruments=instruments, greeks=greeks)
+        )
 
     async def unsubscribe(
         self,

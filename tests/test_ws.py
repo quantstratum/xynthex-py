@@ -453,3 +453,244 @@ def test_ws_hedge_mode_builders_and_decoders() -> None:
     assert snapshot["positionMode"] == "hedge"
     assert snapshot["positions"][0]["positionSide"] == "long"
     assert snapshot["positions"][1]["positionSide"] == "short"
+
+
+def test_ws_v1280_subscribe_greeks_and_golden_frames() -> None:
+    from decimal import Decimal
+
+    from xynthex.types import (
+        Greeks,
+        MarkGreeks,
+        PositionGreeks,
+        UnderlyingGreeks,
+        parse_mark_greeks,
+        parse_position_greeks,
+        parse_underlying_greeks,
+    )
+
+    # Default greeks=False omits "greeks" key for pre-1.2.80 server compatibility.
+    acct_default = build_subscribe(req_id=2, scope="account")
+    assert acct_default == {"type": "subscribe", "id": 2, "scope": "account"}
+    assert "greeks" not in acct_default
+
+    acct_false = build_subscribe(req_id=2, scope="account", greeks=False)
+    assert acct_false == {"type": "subscribe", "id": 2, "scope": "account"}
+    assert "greeks" not in acct_false
+
+    # Golden request vector: subscribe_account_greeks.
+    acct_greeks = build_subscribe(req_id=2, scope="account", greeks=True)
+    assert acct_greeks == {"type": "subscribe", "id": 2, "scope": "account", "greeks": True}
+
+    inst_greeks = build_subscribe(req_id=3, scope="instruments", instruments=[42], greeks=True)
+    assert inst_greeks == {
+        "type": "subscribe",
+        "id": 3,
+        "scope": "instruments",
+        "instruments": [42],
+        "greeks": True,
+    }
+
+    all_greeks = build_subscribe(req_id=4, scope="all", greeks=True)
+    assert all_greeks == {"type": "subscribe", "id": 4, "scope": "all", "greeks": True}
+
+    # Golden vector: mark without greeks.
+    mark_plain = decode_ws_frame(
+        json.dumps(
+            {
+                "feedSeq": "10",
+                "releaseT": "10000",
+                "type": "mark",
+                "instrument": 42,
+                "instSeq": "10",
+                "eventT": "8",
+                "value": "1500.123400",
+            }
+        )
+    )
+    assert parse_mark_greeks(mark_plain) is None
+
+    # Golden vector: mark_with_greeks.
+    mark_with_greeks = decode_ws_frame(
+        json.dumps(
+            {
+                "feedSeq": "10",
+                "releaseT": "10000",
+                "type": "mark",
+                "instrument": 42,
+                "instSeq": "10",
+                "eventT": "8",
+                "value": "15.96",
+                "openInterest": "7",
+                "greeks": {
+                    "forward": "100",
+                    "iv": "0.80000000001",
+                    "delta": "0.579259709439",
+                    "gamma": "0.009776067349",
+                    "vega": "0.195521346988",
+                    "theta": "-0.085707987721",
+                },
+            }
+        )
+    )
+    assert parse_mark_greeks(mark_with_greeks) == MarkGreeks(
+        forward=Decimal("100"),
+        iv=Decimal("0.80000000001"),
+        delta=Decimal("0.579259709439"),
+        gamma=Decimal("0.009776067349"),
+        vega=Decimal("0.195521346988"),
+        theta=Decimal("-0.085707987721"),
+    )
+
+    # Golden vector: mark_with_intrinsic_greeks (iv absent).
+    mark_intrinsic = decode_ws_frame(
+        json.dumps(
+            {
+                "feedSeq": "10",
+                "releaseT": "10000",
+                "type": "mark",
+                "instrument": 42,
+                "instSeq": "10",
+                "eventT": "8",
+                "value": "0",
+                "openInterest": "7",
+                "greeks": {
+                    "forward": "100",
+                    "delta": "0",
+                    "gamma": "0",
+                    "vega": "0",
+                    "theta": "0",
+                },
+            }
+        )
+    )
+    assert parse_mark_greeks(mark_intrinsic) == MarkGreeks(
+        forward=Decimal("100"),
+        iv=None,
+        delta=Decimal("0"),
+        gamma=Decimal("0"),
+        vega=Decimal("0"),
+        theta=Decimal("0"),
+    )
+
+    # Golden vector: collateral_with_greeks.
+    collateral_payload = {
+        "type": "collateral",
+        "seq": "130",
+        "t": "1806048000000000000",
+        "cash": "1000000",
+        "xyz": "0",
+        "equity": "1000500",
+        "collateral": "1000500",
+        "im": "0",
+        "mm": "0",
+        "positions": [
+            {
+                "positionId": "9",
+                "instrument": 9,
+                "lots": "30",
+                "basis": "45000000",
+                "entryPrice": "15",
+                "mark": "15.96",
+                "upnl": "2880000",
+                "realised": "0",
+                "fees": "3000",
+                "funding": "0",
+                "greeks": {
+                    "forward": "100",
+                    "iv": "0.8",
+                    "unit": {
+                        "delta": "0.579259709439",
+                        "gamma": "0.009776067349",
+                        "vega": "0.195521346988",
+                        "theta": "-0.085707987721",
+                    },
+                    "position": {
+                        "delta": "1.737779128317",
+                        "gamma": "0.029328202047",
+                        "vega": "0.586564040964",
+                        "theta": "-0.257123963163",
+                    },
+                },
+            }
+        ],
+        "closed": {
+            "realised": "0",
+            "fees": "0",
+            "funding": "0",
+        },
+        "greeks": [
+            {
+                "underlying": "XYZ",
+                "delta": "1.737779128317",
+                "gamma": "0.029328202047",
+                "vega": "0.586564040964",
+                "theta": "-0.257123963163",
+            }
+        ],
+    }
+    collateral = decode_ws_frame(json.dumps(collateral_payload))
+    expected_pos_greeks = PositionGreeks(
+        forward=Decimal("100"),
+        iv=Decimal("0.8"),
+        unit=Greeks(
+            delta=Decimal("0.579259709439"),
+            gamma=Decimal("0.009776067349"),
+            vega=Decimal("0.195521346988"),
+            theta=Decimal("-0.085707987721"),
+        ),
+        position=Greeks(
+            delta=Decimal("1.737779128317"),
+            gamma=Decimal("0.029328202047"),
+            vega=Decimal("0.586564040964"),
+            theta=Decimal("-0.257123963163"),
+        ),
+    )
+    expected_underlying_greeks = (
+        UnderlyingGreeks(
+            underlying="XYZ",
+            delta=Decimal("1.737779128317"),
+            gamma=Decimal("0.029328202047"),
+            vega=Decimal("0.586564040964"),
+            theta=Decimal("-0.257123963163"),
+        ),
+    )
+    assert parse_position_greeks(collateral["positions"][0]) == expected_pos_greeks
+    assert parse_underlying_greeks(collateral) == expected_underlying_greeks
+
+    # Also verify nested inside accountSnapshot.collateral.
+    snap = decode_ws_frame(
+        json.dumps(
+            {
+                "type": "accountSnapshot",
+                "seq": "130",
+                "t": "1806048000000000000",
+                "collateral": collateral_payload,
+            }
+        )
+    )
+    assert parse_position_greeks(snap["collateral"]["positions"][0]) == expected_pos_greeks
+    assert parse_underlying_greeks(snap["collateral"]) == expected_underlying_greeks
+
+
+async def test_ws_client_subscribe_sends_greeks_only_when_true() -> None:
+    received: list[dict[str, object]] = []
+
+    async def handle_client(websocket: websockets.ServerConnection) -> None:
+        hello = json.loads(await websocket.recv())
+        assert hello["type"] == "hello"
+        await websocket.send(json.dumps({"type": "welcome", "protocol": 1}))
+        for _ in range(2):
+            received.append(json.loads(await websocket.recv()))
+
+    async with websockets.serve(handle_client, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with WsClient(token="ws-tok", url=f"ws://127.0.0.1:{port}") as ws:
+            await ws.connect()
+            await ws.subscribe(req_id=1, scope="account")
+            await ws.subscribe(req_id=2, scope="account", greeks=True)
+            await asyncio.sleep(0.05)
+
+    assert received == [
+        {"type": "subscribe", "id": 1, "scope": "account"},
+        {"type": "subscribe", "id": 2, "scope": "account", "greeks": True},
+    ]

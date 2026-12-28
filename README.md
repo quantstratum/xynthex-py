@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/xynthex)](https://pypi.org/project/xynthex/)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-py)](https://github.com/quantstratum/xynthex-py/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.76-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.76)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.80-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.80)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](./pyproject.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-py.svg)](https://github.com/quantstratum/xynthex-py/issues)
@@ -22,6 +22,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex` (PyPI) | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.10.x` | `1.2.80` | `1.2.80` (Option Greeks on marks & WS, `status.arbitrage`) | `22617` v5 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`77`/`20021` |
 | `0.9.x` | `1.2.76` | `1.2.76` (25 trading + 12 auth paths + Hedge Mode) | `22617` v5 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`77`/`20021` |
 | `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 12 auth paths + Phase 2 composite actions) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 12 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -361,6 +362,58 @@ async def main() -> None:
         trading = RestTrading(rest, start_cl_ord_id=600)
         closed = await trading.close_all_positions()
         print("closed legs:", [(s.ticket.side, s.ticket.position_side) for s in closed.sent])
+
+
+asyncio.run(main())
+```
+
+### Option Greeks
+
+Xynthex exposes undiscounted Black-76 option Greeks in three places (all opt-in, off by default so callers that do not need Greeks pay zero extra payload):
+
+1. **REST marks (`GET /api/v1/marks?includeGreeks=true`)**: call `await rest.marks(include_greeks=True)` to receive per-unit `MarkGreeks` (`forward`, optional `iv`, `delta`, `gamma`, `vega`, `theta`) on each option mark row, decoded with `parse_mark_greeks(row)` (`None` for spot, futures, and perpetuals; `iv` is `None` at the intrinsic limit).
+2. **REST positions (`GET /api/v1/positions?includeGreeks=true` and `GET /api/v1/positions/{positionId}?includeGreeks=true`)**: call `await rest.positions(include_greeks=True)` or `await rest.position(position_id, include_greeks=True)` to receive `PositionGreeks` (`forward`, optional `iv`, `unit`, `position`) on each option position row and portfolio `UnderlyingGreeks` via `parse_position_greeks(pos)` and `parse_underlying_greeks(resp)`.
+3. **WebSocket streaming (`subscribe` with `greeks=True`)**: pass `greeks=True` to `await ws.subscribe(req_id=..., scope=..., greeks=True)`. Market scopes (`"instruments"` and `"all"`) attach `MarkGreeks` to option `mark` frames; `scope="account"` attaches `PositionGreeks` to option rows in `collateral.positions` and `UnderlyingGreeks` to `collateral.greeks` (both on `collateral` and `accountSnapshot.collateral`). When `greeks=False` (the default), `"greeks"` is omitted from the wire frame for compatibility with pre-1.2.80 servers.
+
+```python
+import asyncio
+from xynthex import (
+    RestClient,
+    WsClient,
+    parse_arbitrage_packages,
+    parse_mark_greeks,
+    parse_position_greeks,
+    parse_underlying_greeks,
+)
+
+
+async def main() -> None:
+    async with RestClient(token="your-api-token") as rest:
+        status = await rest.status()
+        arb = parse_arbitrage_packages(status)
+        print("arbitrage packages:", arb)
+
+        marks = await rest.marks(include_greeks=True)
+        for row in marks["marks"]:
+            mg = parse_mark_greeks(row)
+            if mg is not None:
+                print(row["instrument"], "iv:", mg.iv, "delta:", mg.delta)
+
+        pos_resp = await rest.positions(include_greeks=True)
+        print("portfolio greeks:", parse_underlying_greeks(pos_resp))
+        for pos in pos_resp.get("positions", []):
+            pg = parse_position_greeks(pos)
+            if pg is not None:
+                print(pos["positionId"], "pos delta:", pg.position.delta)
+
+    async with WsClient(token="your-api-token") as ws:
+        await ws.connect()
+        await ws.subscribe(req_id=1, scope="all", greeks=True)
+        await ws.subscribe(req_id=2, scope="account", greeks=True)
+        async for msg in ws:
+            if msg["type"] == "mark":
+                print("ws mark greeks:", parse_mark_greeks(msg))
+                break
 
 
 asyncio.run(main())
