@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import IntEnum, StrEnum
+from typing import Any
 
 from xynthex.errors import CodecError
 
@@ -476,3 +478,219 @@ class AuthConfig:
     guest_enabled: bool
     sbe_md_endpoint: str
     sbe_oe_endpoint: str
+
+
+def _parse_wire_decimal(value: object, field: str) -> Decimal:
+    if isinstance(value, bool):
+        raise CodecError(f"invalid decimal for {field}: {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (str, int)):
+        try:
+            dec = Decimal(value)
+        except InvalidOperation as exc:
+            raise CodecError(f"invalid decimal for {field}: {value!r}") from exc
+    else:
+        raise CodecError(f"invalid decimal for {field}: {value!r}")
+    if not dec.is_finite():
+        raise CodecError(f"non-finite decimal for {field}: {value!r}")
+    return dec
+
+
+def _parse_wire_u64(value: object, field: str) -> int:
+    if isinstance(value, bool):
+        raise CodecError(f"invalid u64 for {field}: {value!r}")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+    else:
+        raise CodecError(f"invalid u64 for {field}: {value!r}")
+    if not (0 <= parsed <= U64_MAX):
+        raise CodecError(f"u64 out of range for {field}: {parsed}")
+    return parsed
+
+
+def _require_mapping(value: object, context: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise CodecError(f"expected object for {context}, got {type(value).__name__}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class Greeks:
+    """Black-76 option Greeks: delta, gamma, vega, and theta."""
+
+    delta: Decimal
+    gamma: Decimal
+    vega: Decimal
+    theta: Decimal
+
+    @classmethod
+    def from_wire(cls, data: Mapping[str, Any]) -> Greeks:
+        """Decode a wire ``Greeks`` object into exact ``Decimal`` values."""
+        obj = _require_mapping(data, "Greeks")
+        try:
+            return cls(
+                delta=_parse_wire_decimal(obj["delta"], "delta"),
+                gamma=_parse_wire_decimal(obj["gamma"], "gamma"),
+                vega=_parse_wire_decimal(obj["vega"], "vega"),
+                theta=_parse_wire_decimal(obj["theta"], "theta"),
+            )
+        except KeyError as exc:
+            raise CodecError(f"missing field in Greeks: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class MarkGreeks:
+    """Option Greeks per unit of underlying at the mark.
+
+    ``iv`` is ``None`` when the option is at the intrinsic limit.
+    """
+
+    forward: Decimal
+    delta: Decimal
+    gamma: Decimal
+    vega: Decimal
+    theta: Decimal
+    iv: Decimal | None = None
+
+    @classmethod
+    def from_wire(cls, data: Mapping[str, Any]) -> MarkGreeks:
+        """Decode a wire ``MarkGreeks`` object from REST ``/api/v1/marks`` or WS ``mark``."""
+        obj = _require_mapping(data, "MarkGreeks")
+        raw_iv = obj.get("iv")
+        iv = None if raw_iv is None else _parse_wire_decimal(raw_iv, "iv")
+        try:
+            return cls(
+                forward=_parse_wire_decimal(obj["forward"], "forward"),
+                iv=iv,
+                delta=_parse_wire_decimal(obj["delta"], "delta"),
+                gamma=_parse_wire_decimal(obj["gamma"], "gamma"),
+                vega=_parse_wire_decimal(obj["vega"], "vega"),
+                theta=_parse_wire_decimal(obj["theta"], "theta"),
+            )
+        except KeyError as exc:
+            raise CodecError(f"missing field in MarkGreeks: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class PositionGreeks:
+    """Option position Greeks (per-unit and scaled to position size).
+
+    ``iv`` is ``None`` when the option is at the intrinsic limit.
+    """
+
+    forward: Decimal
+    unit: Greeks
+    position: Greeks
+    iv: Decimal | None = None
+
+    @classmethod
+    def from_wire(cls, data: Mapping[str, Any]) -> PositionGreeks:
+        """Decode a wire ``PositionGreeks`` object from REST positions or WS ``collateral``."""
+        obj = _require_mapping(data, "PositionGreeks")
+        raw_iv = obj.get("iv")
+        iv = None if raw_iv is None else _parse_wire_decimal(raw_iv, "iv")
+        try:
+            return cls(
+                forward=_parse_wire_decimal(obj["forward"], "forward"),
+                iv=iv,
+                unit=Greeks.from_wire(obj["unit"]),
+                position=Greeks.from_wire(obj["position"]),
+            )
+        except KeyError as exc:
+            raise CodecError(f"missing field in PositionGreeks: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class UnderlyingGreeks:
+    """Portfolio Greeks aggregated per underlying."""
+
+    underlying: str
+    delta: Decimal
+    gamma: Decimal
+    vega: Decimal
+    theta: Decimal
+
+    @classmethod
+    def from_wire(cls, data: Mapping[str, Any]) -> UnderlyingGreeks:
+        """Decode a wire ``UnderlyingGreeks`` object."""
+        obj = _require_mapping(data, "UnderlyingGreeks")
+        try:
+            underlying = obj["underlying"]
+            if not isinstance(underlying, str):
+                raise CodecError(f"invalid underlying in UnderlyingGreeks: {underlying!r}")
+            return cls(
+                underlying=underlying,
+                delta=_parse_wire_decimal(obj["delta"], "delta"),
+                gamma=_parse_wire_decimal(obj["gamma"], "gamma"),
+                vega=_parse_wire_decimal(obj["vega"], "vega"),
+                theta=_parse_wire_decimal(obj["theta"], "theta"),
+            )
+        except KeyError as exc:
+            raise CodecError(f"missing field in UnderlyingGreeks: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ArbitragePackages:
+    """Arbitrageur package counters reported on ``GET /api/v1/status``."""
+
+    started: int
+    executed: int
+
+    @classmethod
+    def from_wire(cls, data: Mapping[str, Any]) -> ArbitragePackages:
+        """Decode a wire ``ArbitragePackages`` object."""
+        obj = _require_mapping(data, "ArbitragePackages")
+        try:
+            return cls(
+                started=_parse_wire_u64(obj["started"], "started"),
+                executed=_parse_wire_u64(obj["executed"], "executed"),
+            )
+        except KeyError as exc:
+            raise CodecError(f"missing field in ArbitragePackages: {exc}") from exc
+
+
+def parse_mark_greeks(mark: Mapping[str, Any] | None) -> MarkGreeks | None:
+    """Extract optional :class:`MarkGreeks` from a REST mark row or WS ``mark`` frame."""
+    if mark is None:
+        return None
+    raw = mark.get("greeks")
+    if raw is None:
+        return None
+    return MarkGreeks.from_wire(raw)
+
+
+def parse_position_greeks(position: Mapping[str, Any] | None) -> PositionGreeks | None:
+    """Extract optional :class:`PositionGreeks` from a REST position or WS collateral position."""
+    if position is None:
+        return None
+    raw = position.get("greeks")
+    if raw is None:
+        return None
+    return PositionGreeks.from_wire(raw)
+
+
+def parse_underlying_greeks(
+    container: Mapping[str, Any] | None,
+) -> tuple[UnderlyingGreeks, ...] | None:
+    """Extract optional :class:`UnderlyingGreeks` list from WS ``collateral`` or REST positions."""
+    if container is None:
+        return None
+    raw = container.get("greeks")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise CodecError(f"expected list for greeks, got {type(raw).__name__}")
+    return tuple(UnderlyingGreeks.from_wire(item) for item in raw)
+
+
+def parse_arbitrage_packages(status: Mapping[str, Any] | None) -> ArbitragePackages | None:
+    """Extract optional :class:`ArbitragePackages` from a ``GET /api/v1/status`` payload."""
+    if status is None:
+        return None
+    raw = status.get("arbitrage")
+    if raw is None:
+        return None
+    return ArbitragePackages.from_wire(raw)

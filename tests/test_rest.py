@@ -775,3 +775,130 @@ async def test_rest_hedge_mode_position_mode_409_and_position_side() -> None:
     assert "positionSide" not in order_none_body
     assert trig_long_body is not None
     assert trig_long_body["positionSide"] == "long"
+
+
+async def test_rest_client_v1280_marks_include_greeks_and_status_arbitrage() -> None:
+    from decimal import Decimal
+
+    from xynthex.types import (
+        ArbitragePackages,
+        MarkGreeks,
+        parse_arbitrage_packages,
+        parse_mark_greeks,
+    )
+
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = request.url.query.decode("ascii")
+        seen.append((request.method, request.url.path, query))
+        if request.url.path == "/api/v1/marks":
+            if query == "includeGreeks=true":
+                return httpx.Response(
+                    200,
+                    json={
+                        "feedSeq": "10",
+                        "releaseT": "10000",
+                        "marks": [
+                            {
+                                "instrument": 2,
+                                "instSeq": "5",
+                                "value": "1500.00",
+                                "openInterest": "12",
+                                "status": "Active",
+                            },
+                            {
+                                "instrument": 42,
+                                "instSeq": "10",
+                                "value": "15.96",
+                                "openInterest": "7",
+                                "status": "Active",
+                                "greeks": {
+                                    "forward": "100",
+                                    "iv": "0.80000000001",
+                                    "delta": "0.579259709439",
+                                    "gamma": "0.009776067349",
+                                    "vega": "0.195521346988",
+                                    "theta": "-0.085707987721",
+                                },
+                            },
+                            {
+                                "instrument": 43,
+                                "instSeq": "10",
+                                "value": "0",
+                                "openInterest": "0",
+                                "status": "Active",
+                                "greeks": {
+                                    "forward": "100",
+                                    "delta": "0",
+                                    "gamma": "0",
+                                    "vega": "0",
+                                    "theta": "0",
+                                },
+                            },
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "feedSeq": "10",
+                    "releaseT": "10000",
+                    "marks": [
+                        {
+                            "instrument": 42,
+                            "instSeq": "10",
+                            "value": "15.96",
+                            "openInterest": "7",
+                            "status": "Active",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/v1/status":
+            return httpx.Response(
+                200,
+                json={
+                    "runId": "run-1280",
+                    "phase": "live",
+                    "sealed": False,
+                    "arbitrage": {"started": "42", "executed": "37"},
+                },
+            )
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    async with RestClient(token="v1280-tok", transport=httpx.MockTransport(handler)) as client:
+        plain_marks = await client.marks()
+        assert parse_mark_greeks(plain_marks["marks"][0]) is None
+
+        explicit_false = await client.marks(include_greeks=False)
+        assert parse_mark_greeks(explicit_false["marks"][0]) is None
+
+        with_greeks = await client.marks(include_greeks=True)
+        assert parse_mark_greeks(with_greeks["marks"][0]) is None
+        assert parse_mark_greeks(with_greeks["marks"][1]) == MarkGreeks(
+            forward=Decimal("100"),
+            iv=Decimal("0.80000000001"),
+            delta=Decimal("0.579259709439"),
+            gamma=Decimal("0.009776067349"),
+            vega=Decimal("0.195521346988"),
+            theta=Decimal("-0.085707987721"),
+        )
+        assert parse_mark_greeks(with_greeks["marks"][2]) == MarkGreeks(
+            forward=Decimal("100"),
+            iv=None,
+            delta=Decimal("0"),
+            gamma=Decimal("0"),
+            vega=Decimal("0"),
+            theta=Decimal("0"),
+        )
+
+        status = await client.status()
+        assert parse_arbitrage_packages(status) == ArbitragePackages(started=42, executed=37)
+
+    assert seen == [
+        ("GET", "/api/v1/marks", ""),
+        ("GET", "/api/v1/marks", ""),
+        ("GET", "/api/v1/marks", "includeGreeks=true"),
+        ("GET", "/api/v1/status", ""),
+    ]

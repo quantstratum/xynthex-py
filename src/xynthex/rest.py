@@ -261,9 +261,10 @@ class RestClient:
         """``GET /api/v1/reference``."""
         return await self._get("/api/v1/reference")
 
-    async def marks(self) -> JsonDict:
+    async def marks(self, *, include_greeks: bool = False) -> JsonDict:
         """``GET /api/v1/marks``."""
-        return await self._get("/api/v1/marks")
+        params: dict[str, str] | None = {"includeGreeks": "true"} if include_greeks else None
+        return await self._get("/api/v1/marks", params=params)
 
     async def funding(self, instrument_id: int) -> JsonDict:
         """``GET /api/v1/funding/{id}``."""

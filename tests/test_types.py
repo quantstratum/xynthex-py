@@ -17,17 +17,26 @@ from xynthex.types import (
     SBE_POSITION_SIDE_LONG,
     SBE_POSITION_SIDE_NONE,
     SBE_POSITION_SIDE_SHORT,
+    ArbitragePackages,
     CancelReason,
     Dec128,
+    Greeks,
+    MarkGreeks,
     MassCancelOutcome,
     MassCancelScope,
     MassCancelSide,
+    PositionGreeks,
     PositionMode,
     PositionModeRejectReason,
     PositionSide,
     ReasonCode,
     Side,
     TriggerReject,
+    UnderlyingGreeks,
+    parse_arbitrage_packages,
+    parse_mark_greeks,
+    parse_position_greeks,
+    parse_underlying_greeks,
 )
 
 
@@ -72,7 +81,7 @@ def test_reason_codes_cover_0_through_35() -> None:
     assert ReasonCode.UNKNOWN_POSITION.wire_name == "UnknownPosition"
     assert int(ReasonCode.POSITION_SIDE) == 35
     assert ReasonCode.POSITION_SIDE.wire_name == "PositionSide"
-    assert XYNTHEX_SERVER_VERSION == "1.2.76"
+    assert XYNTHEX_SERVER_VERSION == "1.2.80"
     for code in codes:
         assert code.wire_name[0].isupper()
 
@@ -141,3 +150,99 @@ def test_hedge_mode_types_sbe_and_fix_helpers() -> None:
 
     assert int(TriggerReject.POSITION_SIDE) == 8
     assert [int(r) for r in TriggerReject] == list(range(9))
+
+
+def test_greeks_and_arbitrage_packages_parsing_and_validation() -> None:
+    mg = MarkGreeks.from_wire(
+        {
+            "forward": "100",
+            "iv": "0.80000000001",
+            "delta": "0.579259709439",
+            "gamma": "0.009776067349",
+            "vega": "0.195521346988",
+            "theta": "-0.085707987721",
+        }
+    )
+    assert mg.forward == Decimal("100")
+    assert mg.iv == Decimal("0.80000000001")
+    assert mg.delta == Decimal("0.579259709439")
+    assert mg.theta == Decimal("-0.085707987721")
+
+    intrinsic = MarkGreeks.from_wire(
+        {
+            "forward": "100",
+            "delta": "0",
+            "gamma": "0",
+            "vega": "0",
+            "theta": "0",
+        }
+    )
+    assert intrinsic.iv is None
+    assert intrinsic.delta == Decimal("0")
+
+    pg = PositionGreeks.from_wire(
+        {
+            "forward": "100",
+            "iv": "0.8",
+            "unit": {
+                "delta": "0.5",
+                "gamma": "0.01",
+                "vega": "0.2",
+                "theta": "-0.05",
+            },
+            "position": {
+                "delta": "1.5",
+                "gamma": "0.03",
+                "vega": "0.6",
+                "theta": "-0.15",
+            },
+        }
+    )
+    assert pg.unit == Greeks(
+        delta=Decimal("0.5"),
+        gamma=Decimal("0.01"),
+        vega=Decimal("0.2"),
+        theta=Decimal("-0.05"),
+    )
+    assert pg.position.delta == Decimal("1.5")
+
+    ug = UnderlyingGreeks.from_wire(
+        {
+            "underlying": "XYZ",
+            "delta": "1.737779128317",
+            "gamma": "0.029328202047",
+            "vega": "0.586564040964",
+            "theta": "-0.257123963163",
+        }
+    )
+    assert ug.underlying == "XYZ"
+    assert ug.delta == Decimal("1.737779128317")
+
+    arb = ArbitragePackages.from_wire({"started": "12", "executed": "9"})
+    assert arb == ArbitragePackages(started=12, executed=9)
+
+    assert parse_mark_greeks({"instrument": 1, "value": "100"}) is None
+    assert parse_mark_greeks(None) is None
+    assert parse_position_greeks({"positionId": "1", "lots": "5"}) is None
+    assert parse_position_greeks(None) is None
+    assert parse_underlying_greeks({"type": "collateral"}) is None
+    assert parse_underlying_greeks(None) is None
+    assert parse_arbitrage_packages({"runId": "r1", "phase": "live", "sealed": False}) is None
+    assert parse_arbitrage_packages(None) is None
+
+    with pytest.raises(CodecError):
+        MarkGreeks.from_wire(
+            {"forward": 100.5, "delta": "0", "gamma": "0", "vega": "0", "theta": "0"}
+        )
+    with pytest.raises(CodecError):
+        MarkGreeks.from_wire(
+            {"forward": "NaN", "delta": "0", "gamma": "0", "vega": "0", "theta": "0"}
+        )
+    with pytest.raises(CodecError):
+        MarkGreeks.from_wire({"forward": "100"})
+    with pytest.raises(CodecError):
+        ArbitragePackages.from_wire({"started": "-1", "executed": "0"})
+    with pytest.raises(CodecError):
+        ArbitragePackages.from_wire({"started": True, "executed": "0"})
+    with pytest.raises(CodecError):
+        parse_underlying_greeks({"greeks": "not-a-list"})
