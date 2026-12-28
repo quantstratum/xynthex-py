@@ -114,6 +114,7 @@ class OpenOrderInfo:
     instrument: int
     cl_ord_id: int = 0
     position_side: PositionSide | None = None
+    display_qty: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,12 +362,14 @@ def _coerce_open_order(raw: OpenOrderInfo | Mapping[str, Any]) -> OpenOrderInfo:
         raise CodecError("open order mapping requires 'orderId', 'session', and 'instrument'")
     cl_raw = raw.get("cl_ord_id", raw.get("clOrdId", 0))
     pos_side_raw = raw.get("position_side", raw.get("positionSide"))
+    disp_raw = raw.get("display_qty", raw.get("displayQty"))
     return OpenOrderInfo(
         order_id=_parse_int(order_id_raw, "orderId"),
         session=_parse_int(raw["session"], "session"),
         instrument=_parse_int(raw["instrument"], "instrument"),
         cl_ord_id=_parse_int(cl_raw, "clOrdId") if cl_raw is not None else 0,
         position_side=_coerce_position_side(pos_side_raw),
+        display_qty=_parse_int(disp_raw, "displayQty") if disp_raw is not None else None,
     )
 
 

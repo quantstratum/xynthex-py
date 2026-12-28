@@ -18,6 +18,12 @@ from xynthex.auth import (
     UserKind,
     bootstrap_guest,
 )
+from xynthex.book import (
+    BookPriceLevel,
+    BookQueueOrder,
+    LocalBook,
+    OrderQueuePosition,
+)
 from xynthex.errors import (
     ApiError,
     AuthError,
@@ -139,7 +145,7 @@ from xynthex.types import (
 )
 from xynthex.ws import WsClient
 
-XYNTHEX_SERVER_VERSION: str = "1.2.80"
+XYNTHEX_SERVER_VERSION: str = "1.2.83"
 
 __all__ = [
     "DEFAULT_FIX_HOST",
@@ -170,6 +176,8 @@ __all__ = [
     "AuthClient",
     "AuthConfig",
     "AuthError",
+    "BookPriceLevel",
+    "BookQueueOrder",
     "CancelAllResult",
     "CancelFailure",
     "CancelReason",
@@ -209,6 +217,7 @@ __all__ = [
     "InstrumentStatus",
     "KeyScope",
     "Liquidity",
+    "LocalBook",
     "MarkGreeks",
     "MassCancelOutcome",
     "MassCancelScope",
@@ -217,6 +226,7 @@ __all__ = [
     "OpenOrderInfo",
     "OrdType",
     "OrderFailure",
+    "OrderQueuePosition",
     "OrderRefBy",
     "OrderStatus",
     "OrderSubmission",

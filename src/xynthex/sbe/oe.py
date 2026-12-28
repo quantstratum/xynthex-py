@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE Order Entry codecs (Schema 22617 v5, Templates 100..130) and async FIXP/TLS client."""
+"""SBE Order Entry codecs (Schema 22617 v6, Templates 100..130) and async FIXP/TLS client."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from xynthex.sbe.codec import (
     SBE_HEADER_LEN,
     SOFH_HEADER_LEN,
     SbeHeader,
+    check_u64,
     decode_dec128,
     decode_quanta128,
     decode_sbe_header,
@@ -174,7 +175,7 @@ class Credentials:
 
 @dataclass(frozen=True, slots=True)
 class NewOrder:
-    """NewOrder (template 101, block 40)."""
+    """NewOrder (template 101, block 48)."""
 
     cl_ord_id: int
     instrument: int
@@ -184,6 +185,7 @@ class NewOrder:
     price: int
     tif: int
     exec_inst: int = 0
+    display_qty: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,13 +269,14 @@ class SessionInfo:
 
 @dataclass(frozen=True, slots=True)
 class OrderAccepted:
-    """OrderAccepted (template 111, block 116)."""
+    """OrderAccepted (template 111, block 124)."""
 
     order: OrderReportHeader
     req_ref: int
     req_session: int
     limit: int
     position_side: int = 0
+    display_qty: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,10 +606,15 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         )
     if isinstance(msg, NewOrder):
         return (
-            _header(40, TEMPLATE_NEW_ORDER)
+            _header(48, TEMPLATE_NEW_ORDER)
             + struct.pack("<QIBQB", msg.cl_ord_id, msg.instrument, msg.side, msg.qty, msg.ord_type)
             + encode_ticks128(msg.price)
-            + struct.pack("<BB", msg.tif, msg.exec_inst)
+            + struct.pack(
+                "<BBQ",
+                msg.tif,
+                msg.exec_inst,
+                check_u64(msg.display_qty, "display_qty"),
+            )
         )
     if isinstance(msg, CancelOrder):
         return _header(17, TEMPLATE_CANCEL_ORDER) + struct.pack(
@@ -652,11 +660,15 @@ def encode_oe(msg: SbeOeMessage) -> bytes:
         )
     if isinstance(msg, OrderAccepted):
         return (
-            _header(116, TEMPLATE_ORDER_ACCEPTED)
+            _header(124, TEMPLATE_ORDER_ACCEPTED)
             + _encode_ord_hdr(msg.order)
             + struct.pack("<QI", msg.req_ref, msg.req_session)
             + encode_ticks128(msg.limit)
-            + struct.pack("<B", msg.position_side)
+            + struct.pack(
+                "<BQ",
+                msg.position_side,
+                check_u64(msg.display_qty, "display_qty"),
+            )
         )
     if isinstance(msg, OrderRejected):
         return (
@@ -848,10 +860,13 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
         price = decode_ticks128(buf, body + 22)
         (tif,) = struct.unpack_from("<B", buf, body + 38)
         if hdr.version >= 4 and hdr.block_length >= 40:
-            require_bytes(buf, body, 40, "NewOrder")
             (exec_inst,) = struct.unpack_from("<B", buf, body + 39)
         else:
             exec_inst = 0
+        if hdr.version >= 6 and hdr.block_length >= 48:
+            (display_qty,) = struct.unpack_from("<Q", buf, body + 40)
+        else:
+            display_qty = 0
         return NewOrder(
             cl_ord_id=cl_ord_id,
             instrument=inst,
@@ -861,6 +876,7 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             price=price,
             tif=tif,
             exec_inst=exec_inst,
+            display_qty=display_qty,
         )
     if tid == TEMPLATE_CANCEL_ORDER:
         require_bytes(buf, body, 17, "CancelOrder")
@@ -930,12 +946,17 @@ def decode_oe(buf: bytes) -> SbeOeMessage:
             (position_side,) = struct.unpack_from("<B", buf, body + 115)
         else:
             position_side = 0
+        if hdr.version >= 6 and hdr.block_length >= 124:
+            (display_qty,) = struct.unpack_from("<Q", buf, body + 116)
+        else:
+            display_qty = 0
         return OrderAccepted(
             order=order,
             req_ref=req_ref,
             req_session=req_session,
             limit=limit,
             position_side=position_side,
+            display_qty=display_qty,
         )
     if tid == TEMPLATE_ORDER_REJECTED:
         require_bytes(buf, body, 103, "OrderRejected")
@@ -1433,6 +1454,7 @@ class SbeOeClient:
         tif: Tif | int,
         exec_inst: int = 0,
         position_side: PositionSide | int | None = None,
+        display_qty: int = 0,
     ) -> int:
         """Send ``NewOrder (101)``."""
         combined_exec_inst = exec_inst
@@ -1455,6 +1477,7 @@ class SbeOeClient:
                 price=price,
                 tif=int(tif),
                 exec_inst=combined_exec_inst,
+                display_qty=check_u64(display_qty, "display_qty"),
             )
         )
 

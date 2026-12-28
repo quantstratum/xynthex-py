@@ -902,3 +902,126 @@ async def test_rest_client_v1280_marks_include_greeks_and_status_arbitrage() -> 
         ("GET", "/api/v1/marks", "includeGreeks=true"),
         ("GET", "/api/v1/status", ""),
     ]
+
+
+async def test_rest_client_v1283_iceberg_and_book_orders() -> None:
+    seen: list[tuple[str, str, str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body: object = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query.decode("ascii"),
+                body,
+            )
+        )
+        if request.method == "POST" and request.url.path == "/api/v1/orders":
+            if isinstance(body, dict) and body.get("displayQty") == "0":
+                return httpx.Response(
+                    422,
+                    json={"outcome": "rejected", "reason": "InvalidDisplayQty", "reports": []},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "outcome": "accepted",
+                    "reports": [{"type": "orderAccepted", "displayQty": "2"}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "feedSeq": "10",
+                "releaseT": "1000",
+                "book": {
+                    "type": "bookSnapshot",
+                    "feedSeq": "10",
+                    "releaseT": "1000",
+                    "instrument": 42,
+                    "instSeq": "5",
+                    "part": 0,
+                    "lastPart": True,
+                    "levels": [
+                        {
+                            "side": "bid",
+                            "price": "3001",
+                            "qty": "10",
+                            "orders": [{"orderId": "5001", "qty": "10"}],
+                        }
+                    ],
+                },
+            },
+        )
+
+    async with RestClient(token="v1283-tok", transport=httpx.MockTransport(handler)) as client:
+        await client.book(42)
+        await client.book(42, orders=False)
+        resp_orders = await client.book(42, orders=True)
+        assert resp_orders["book"]["levels"][0]["orders"] == [{"orderId": "5001", "qty": "10"}]
+
+        await client.place_order(
+            cl_ord_id=101,
+            instrument=42,
+            side="buy",
+            qty=10,
+            ord_type="limit",
+            price=3001,
+            tif="gtc",
+            display_qty=2,
+        )
+        await client.place_order(
+            cl_ord_id=102,
+            instrument=42,
+            side="buy",
+            qty=10,
+            ord_type="limit",
+            price=3001,
+            tif="gtc",
+            display_qty="2",
+        )
+        await client.place_order(
+            cl_ord_id=103,
+            instrument=42,
+            side="buy",
+            qty=10,
+            ord_type="limit",
+            price=3001,
+            tif="gtc",
+        )
+        with pytest.raises(ApiError) as exc_info:
+            await client.place_order(
+                cl_ord_id=104,
+                instrument=42,
+                side="buy",
+                qty=10,
+                ord_type="limit",
+                price=3001,
+                tif="gtc",
+                display_qty=0,
+            )
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.reason == "InvalidDisplayQty"
+
+        with pytest.raises(CodecError):
+            await client.place_order(
+                cl_ord_id=105,
+                instrument=42,
+                side="buy",
+                qty=10,
+                ord_type="limit",
+                price=3001,
+                tif="gtc",
+                display_qty=-5,
+            )
+
+    assert seen[0] == ("GET", "/api/v1/book/42", "", None)
+    assert seen[1] == ("GET", "/api/v1/book/42", "", None)
+    assert seen[2] == ("GET", "/api/v1/book/42", "orders=true", None)
+    assert isinstance(seen[3][3], dict)
+    assert seen[3][3]["displayQty"] == "2"
+    assert isinstance(seen[4][3], dict)
+    assert seen[4][3]["displayQty"] == "2"
+    assert isinstance(seen[5][3], dict)
+    assert "displayQty" not in seen[5][3]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Tests for all SBE-OE templates (Schema 22617, Version 4, IDs 100..130) and SbeOeClient."""
+"""Tests for all SBE-OE templates (Schema 22617, Version 6, IDs 100..130) and SbeOeClient."""
 
 from __future__ import annotations
 
@@ -123,9 +123,10 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
                 10_000,
                 0,
                 EXEC_INST_POST_ONLY | EXEC_INST_REDUCE_ONLY | EXEC_INST_LONG_LEG,
+                2,
             ),
             101,
-            40,
+            48,
         ),
         (CancelOrder(0, 9001, 0), 102, 17),
         (ReplaceOrder(1, 0, 1001, 10_050, 12), 103, 41),
@@ -140,7 +141,7 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
         (CancelTrigger(2001), 106, 8),
         (MassCancel(int(MassCancelScope.INSTRUMENT), 1, int(MassCancelSide.BUY), True), 107, 7),
         (SessionInfo(5, 42, 1, 6, d001), 110, 30),
-        (OrderAccepted(ord_hdr, 1, 5, 10_000, SBE_POSITION_SIDE_LONG), 111, 116),
+        (OrderAccepted(ord_hdr, 1, 5, 10_000, SBE_POSITION_SIDE_LONG, 2), 111, 124),
         (
             OrderRejected(ord_hdr, 2, 5, 7, 0, "insufficient margin", SBE_POSITION_SIDE_SHORT),
             112,
@@ -208,7 +209,7 @@ def test_all_sbe_oe_templates_round_trip_and_block_lengths() -> None:
         ),
     ]
 
-    assert APP_SCHEMA_VERSION == 5
+    assert APP_SCHEMA_VERSION == 6
     for msg, expected_tid, expected_blk in cases:
         raw = encode_oe(msg)
         hdr = decode_sbe_header(raw)
@@ -1143,3 +1144,151 @@ async def test_sbe_oe_tls_repeated_cancelled_reads_detect_silent_cut(
                     await oe.send_heartbeat()
         finally:
             keep_open.set()
+
+
+def test_sbe_oe_v5_backward_compatibility_for_new_order_and_order_accepted() -> None:
+    from xynthex.sbe.codec import encode_quanta128
+
+    v5_new = (
+        encode_sbe_header(
+            SbeHeader(block_length=40, template_id=101, schema_id=APP_SCHEMA_ID, version=5)
+        )
+        + struct.pack("<QIBQB", 1001, 1, 0, 10, 0)
+        + encode_ticks128(10_000)
+        + struct.pack("<BB", 0, EXEC_INST_POST_ONLY)
+    )
+    decoded_new = decode_oe(v5_new)
+    assert decoded_new == NewOrder(
+        1001,
+        1,
+        0,
+        10,
+        0,
+        10_000,
+        0,
+        exec_inst=EXEC_INST_POST_ONLY,
+        display_qty=0,
+    )
+
+    rpt = ReportHeader(acct_seq=10, seq=20, index=1, t=123456, session=5, replayed=False)
+    ord_hdr = OrderReportHeader(
+        report=rpt,
+        order_id=9001,
+        cl_ord_id=1001,
+        instrument=1,
+        side=0,
+        cum_qty=0,
+        cum_cash=0,
+        leaves=10,
+        status=0,
+    )
+    v5_acc = (
+        encode_sbe_header(
+            SbeHeader(block_length=116, template_id=111, schema_id=APP_SCHEMA_ID, version=5)
+        )
+        + struct.pack("<QQIQIB", 10, 20, 1, 123456, 5, 0)
+        + struct.pack("<QQIBQ", 9001, 1001, 1, 0, 0)
+        + encode_quanta128(0)
+        + struct.pack("<QB", 10, 0)
+        + struct.pack("<QI", 1, 5)
+        + encode_ticks128(10_000)
+        + struct.pack("<B", SBE_POSITION_SIDE_LONG)
+    )
+    decoded_acc = decode_oe(v5_acc)
+    assert decoded_acc == OrderAccepted(
+        order=ord_hdr,
+        req_ref=1,
+        req_session=5,
+        limit=10_000,
+        position_side=SBE_POSITION_SIDE_LONG,
+        display_qty=0,
+    )
+
+
+async def test_sbe_oe_client_new_order_iceberg_display_qty_loopback() -> None:
+    seen_orders: list[NewOrder] = []
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            for _ in range(2):
+                hdr = await reader.readexactly(SOFH_HEADER_LEN)
+                total_len, _ = decode_sofh_header(hdr)
+                payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+                msg = decode_oe_wire(payload)
+                if isinstance(msg, Negotiate):
+                    writer.write(
+                        encode_sofh(
+                            encode_fixp(
+                                NegotiationResponse(
+                                    session_id=msg.session_id,
+                                    request_timestamp=msg.timestamp,
+                                    server_flow=msg.client_flow,
+                                    credentials=b"",
+                                )
+                            )
+                        )
+                    )
+                    await writer.drain()
+                elif isinstance(msg, Establish):
+                    writer.write(
+                        encode_sofh(
+                            encode_fixp(
+                                EstablishmentAck(
+                                    session_id=msg.session_id,
+                                    request_timestamp=msg.timestamp,
+                                    keepalive_interval=msg.keepalive_interval,
+                                    next_seq_no=msg.next_seq_no,
+                                )
+                            )
+                        )
+                    )
+                    await writer.drain()
+
+            for _ in range(2):
+                hdr = await reader.readexactly(SOFH_HEADER_LEN)
+                total_len, _ = decode_sofh_header(hdr)
+                payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+                app_msg = decode_oe_wire(payload)
+                assert isinstance(app_msg, NewOrder)
+                seen_orders.append(app_msg)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeOeClient(
+            account_id=42,
+            token="oe-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as oe,
+    ):
+        await oe.connect()
+        await oe.new_order(
+            cl_ord_id=101,
+            instrument=42,
+            side=Side.BUY,
+            qty=10,
+            ord_type=OrdType.LIMIT,
+            price=3001,
+            tif=Tif.GTC,
+            display_qty=2,
+        )
+        await oe.new_order(
+            cl_ord_id=102,
+            instrument=42,
+            side=Side.BUY,
+            qty=10,
+            ord_type=OrdType.LIMIT,
+            price=3001,
+            tif=Tif.GTC,
+        )
+        await asyncio.sleep(0.05)
+
+    assert len(seen_orders) == 2
+    assert seen_orders[0].display_qty == 2
+    assert seen_orders[1].display_qty == 0

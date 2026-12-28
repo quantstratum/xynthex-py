@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Tests for all SBE-MD templates (Schema 22617, Version 4, IDs 1..24) and SbeMdClient."""
+"""Tests for all SBE-MD templates (Schema 22617, Version 6, IDs 1..25) and SbeMdClient."""
 
 from __future__ import annotations
 
@@ -19,15 +19,20 @@ from xynthex import HeartbeatTimeoutError
 from xynthex.errors import SessionError, XynthexError
 from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
+    SbeHeader,
     decode_md_length,
     decode_sbe_header,
+    encode_group_header,
     encode_md_frame,
+    encode_sbe_header,
 )
 from xynthex.sbe.md import (
     APP_SCHEMA_ID,
     APP_SCHEMA_VERSION,
     BookDelta,
     BookLevel,
+    BookOrder,
+    BookOrders,
     BookSnapshot,
     DefinitionsEnd,
     Fixing,
@@ -71,7 +76,8 @@ def test_all_sbe_md_templates_round_trip_and_block_lengths() -> None:
         (MdLogon(token="tok.sig"), 1, 0),
         (MdLogonAck(1, 3, 5000, 64, 6, d001), 2, 37),
         (MdLogonReject(reason=28), 3, 2),
-        (Subscribe(request_id=1, scope=0, instruments=(1, 2, 3)), 4, 5),
+        (Subscribe(request_id=1, scope=0, instruments=(1, 2, 3)), 4, 6),
+        (Subscribe(request_id=10, scope=0, instruments=(1, 2), orders=True), 4, 6),
         (Unsubscribe(request_id=2, scope=1, instruments=()), 5, 5),
         (SubscribeAck(request_id=1), 6, 4),
         (SubscribeReject(request_id=3, reason=0, instrument=999), 7, 10),
@@ -156,7 +162,25 @@ def test_all_sbe_md_templates_round_trip_and_block_lengths() -> None:
         (RunStatus(d1, 5000, 0, False), 22, 34),
         (RunEnded(15), 23, 8),
         (DefinitionsEnd(1, 5), 24, 12),
+        (
+            BookOrders(
+                feed_seq=16,
+                release_t=1600,
+                instrument=1,
+                inst_seq=11,
+                part=0,
+                last_part=True,
+                orders=(
+                    BookOrder(side=0, price=10_000, order_id=5001, qty=10),
+                    BookOrder(side=1, price=10_005, order_id=5002, qty=20),
+                ),
+            ),
+            25,
+            33,
+        ),
     ]
+
+    assert APP_SCHEMA_VERSION == 6
 
     for msg, expected_tid, expected_blk in cases:
         raw = encode_md(msg)
@@ -606,3 +630,65 @@ async def test_sbe_md_tls_repeated_cancelled_reads_detect_silent_cut(
                     await md.subscribe(request_id=1, scope=MdScope.ALL)
         finally:
             keep_open.set()
+
+
+def test_sbe_md_subscribe_v5_backward_compatibility() -> None:
+    v5_sub = (
+        encode_sbe_header(
+            SbeHeader(block_length=5, template_id=4, schema_id=APP_SCHEMA_ID, version=5)
+        )
+        + struct.pack("<IB", 77, 0)
+        + encode_group_header(4, 2)
+        + struct.pack("<II", 1, 42)
+    )
+    decoded = decode_md(v5_sub)
+    assert decoded == Subscribe(request_id=77, scope=0, instruments=(1, 42), orders=False)
+
+
+async def test_sbe_md_client_subscribe_orders_and_book_orders_loopback() -> None:
+    expected_orders = BookOrders(
+        feed_seq=20,
+        release_t=2_000,
+        instrument=1,
+        inst_seq=5,
+        part=0,
+        last_part=True,
+        orders=(BookOrder(side=0, price=10_000, order_id=9001, qty=15),),
+    )
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+
+            prefix2 = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            sub = decode_md(await reader.readexactly(decode_md_length(prefix2)))
+            assert isinstance(sub, Subscribe)
+            assert sub.orders is True
+            assert sub.instruments == (1,)
+            writer.write(encode_md_frame(encode_md(SubscribeAck(request_id=sub.request_id))))
+            writer.write(encode_md_frame(encode_md(expected_orders)))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(token="md-token", host="127.0.0.1", port=port, ssl_context=False) as md,
+    ):
+        await md.connect()
+        await md.subscribe(request_id=12, scope=MdScope.INSTRUMENTS, instruments=[1], orders=True)
+        ack = await md.read_message()
+        assert ack == SubscribeAck(request_id=12)
+        orders_msg = await md.read_message()
+        assert orders_msg == expected_orders

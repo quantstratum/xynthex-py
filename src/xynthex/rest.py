@@ -11,7 +11,7 @@ from urllib.parse import quote
 import httpx
 
 from xynthex.errors import ApiError, CodecError
-from xynthex.types import DEFAULT_REST_BASE_URL, AuthConfig, PositionMode, PositionSide
+from xynthex.types import DEFAULT_REST_BASE_URL, U64_MAX, AuthConfig, PositionMode, PositionSide
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -47,6 +47,23 @@ def _u64_str(value: int, field: str) -> str:
     if value < 0:
         raise CodecError(f"rest field {field} must be non-negative, got {value}")
     return str(value)
+
+
+def _u64_int_or_str(value: int | str, field: str) -> str:
+    if isinstance(value, bool):
+        raise CodecError(f"rest field {field} must be a non-negative u64, got bool")
+    if isinstance(value, int):
+        if not (0 <= value <= U64_MAX):
+            raise CodecError(f"rest field {field} out of u64 range: {value}")
+        return str(value)
+    if isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+        if not (0 <= parsed <= U64_MAX):
+            raise CodecError(f"rest field {field} out of u64 range: {value!r}")
+        return str(parsed)
+    raise CodecError(
+        f"rest field {field} must be a non-negative u64 or digit string, got {value!r}"
+    )
 
 
 def _u128_str(value: int, field: str) -> str:
@@ -270,9 +287,10 @@ class RestClient:
         """``GET /api/v1/funding/{id}``."""
         return await self._get(f"/api/v1/funding/{instrument_id}")
 
-    async def book(self, instrument_id: int) -> JsonDict:
+    async def book(self, instrument_id: int, *, orders: bool = False) -> JsonDict:
         """``GET /api/v1/book/{id}``."""
-        return await self._get(f"/api/v1/book/{instrument_id}")
+        params: dict[str, str] | None = {"orders": "true"} if orders else None
+        return await self._get(f"/api/v1/book/{instrument_id}", params=params)
 
     async def trades(self, instrument_id: int, *, limit: int | None = None) -> JsonDict:
         """``GET /api/v1/trades/{id}``."""
@@ -394,6 +412,7 @@ class RestClient:
         post_only: bool = False,
         reduce_only: bool = False,
         position_side: PositionSide | RestPositionSide | None = None,
+        display_qty: int | str | None = None,
     ) -> JsonDict:
         """``POST /api/v1/orders`` (accepts HTTP 200 and 202)."""
         if instrument is None and symbol is None:
@@ -418,6 +437,8 @@ class RestClient:
             body["reduceOnly"] = True
         if position_side is not None:
             body["positionSide"] = _position_side_str(position_side)
+        if display_qty is not None:
+            body["displayQty"] = _u64_int_or_str(display_qty, "displayQty")
         return await self._post("/api/v1/orders", json_body=body)
 
     async def mass_cancel_orders(

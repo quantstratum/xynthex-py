@@ -815,3 +815,140 @@ async def test_fix_position_effect_tag_77_encode_and_decode() -> None:
         ("204", "2", "O"),
         ("205", "1", None),
     ]
+
+
+async def test_fix_v1283_iceberg_max_floor_tag_111() -> None:
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            logon_raw = await read_fix_frame(reader)
+            decode_fix_message(logon_raw)
+            writer.write(
+                encode_fix_message(
+                    msg_type="A",
+                    seq_num=1,
+                    sender_comp_id="XYNTHEX",
+                    target_comp_id="ACC7",
+                    body_fields=[(98, "0"), (108, "30")],
+                )
+            )
+            await writer.drain()
+
+            out_seq = 2
+            for _ in range(4):
+                frame = await read_fix_frame(reader)
+                msg = decode_fix_message(frame)
+                seen.append((msg.msg_type, msg.get(11), msg.get(111)))
+                er_fields: list[tuple[int, str]] = [
+                    (37, "5001"),
+                    (11, msg.get(11) or "0"),
+                    (17, f"ex-{out_seq}"),
+                    (150, "0"),
+                    (39, "0"),
+                    (55, "XYZ-USDC"),
+                    (54, "1"),
+                    (151, "10"),
+                    (14, "0"),
+                ]
+                max_floor = msg.get(111)
+                if max_floor is not None:
+                    er_fields.append((111, max_floor))
+                writer.write(
+                    encode_fix_message(
+                        msg_type="8",
+                        seq_num=out_seq,
+                        sender_comp_id="XYNTHEX",
+                        target_comp_id="ACC7",
+                        body_fields=er_fields,
+                    )
+                )
+                out_seq += 1
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as client,
+    ):
+        await client.logon(heartbeat_int=30)
+
+        await client.new_order_single(
+            cl_ord_id=301,
+            symbol="XYZ-USDC",
+            side="1",
+            order_qty=10,
+            ord_type="2",
+            price=Decimal("30.01"),
+            time_in_force="1",
+            max_floor=2,
+        )
+        rpt1 = await client.read_parsed_message()
+        assert isinstance(rpt1, FixExecutionReport)
+        assert rpt1.max_floor == 2
+
+        await client.new_order_single(
+            cl_ord_id=302,
+            symbol="XYZ-USDC",
+            side="1",
+            order_qty=10,
+            ord_type="2",
+            price=Decimal("30.01"),
+            time_in_force="1",
+        )
+        rpt2 = await client.read_parsed_message()
+        assert isinstance(rpt2, FixExecutionReport)
+        assert rpt2.max_floor is None
+
+        await client.replace_order(
+            cl_ord_id=303,
+            orig_cl_ord_id=301,
+            symbol="XYZ-USDC",
+            side="1",
+            order_qty=12,
+            price=Decimal("30.02"),
+            max_floor=2,
+        )
+        rpt3 = await client.read_parsed_message()
+        assert isinstance(rpt3, FixExecutionReport)
+        assert rpt3.max_floor == 2
+
+        await client.replace_order(
+            cl_ord_id=304,
+            orig_cl_ord_id=302,
+            symbol="XYZ-USDC",
+            side="1",
+            order_qty=12,
+            price=Decimal("30.02"),
+        )
+        rpt4 = await client.read_parsed_message()
+        assert isinstance(rpt4, FixExecutionReport)
+        assert rpt4.max_floor is None
+
+        with pytest.raises(CodecError):
+            await client.new_order_single(
+                cl_ord_id=305,
+                symbol="XYZ-USDC",
+                side="1",
+                order_qty=10,
+                ord_type="2",
+                price=Decimal("30.01"),
+                max_floor=-1,
+            )
+
+    assert seen == [
+        ("D", "301", "2"),
+        ("D", "302", None),
+        ("G", "303", "2"),
+        ("G", "304", None),
+    ]
