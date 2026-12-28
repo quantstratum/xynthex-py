@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""SBE Market Data codecs (Schema 22617, Version 5, Templates 1..24) and async TLS client."""
+"""SBE Market Data codecs (Schema 22617, Version 6, Templates 1..25) and async TLS client."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from xynthex.sbe.codec import (
     MD_LENGTH_PREFIX_LEN,
     SBE_HEADER_LEN,
     SbeHeader,
+    check_u64,
     decode_dec128,
     decode_fixed_ascii,
     decode_group_header,
@@ -43,7 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
 APP_SCHEMA_ID: int = 22617
-APP_SCHEMA_VERSION: int = 5
+APP_SCHEMA_VERSION: int = 6
 _LIVENESS_MULTIPLIER: int = 3
 _DEFAULT_MD_HEARTBEAT_S: float = 5.0
 
@@ -71,6 +72,7 @@ TEMPLATE_HEARTBEAT: int = 21
 TEMPLATE_RUN_STATUS: int = 22
 TEMPLATE_RUN_ENDED: int = 23
 TEMPLATE_DEFINITIONS_END: int = 24
+TEMPLATE_BOOK_ORDERS: int = 25
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +103,12 @@ class MdLogonReject:
 
 @dataclass(frozen=True, slots=True)
 class Subscribe:
-    """Subscribe (template 4, block 5 + instruments group)."""
+    """Subscribe (template 4, block 6 + instruments group)."""
 
     request_id: int
     scope: int
     instruments: tuple[int, ...] = ()
+    orders: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +377,29 @@ class DefinitionsEnd:
     def_seq: int
 
 
+@dataclass(frozen=True, slots=True)
+class BookOrder:
+    """BookOrders repeating order entry (33 bytes)."""
+
+    side: int
+    price: int
+    order_id: int
+    qty: int
+
+
+@dataclass(frozen=True, slots=True)
+class BookOrders:
+    """BookOrders (template 25, block 33 + orders group, sinceVersion 6)."""
+
+    feed_seq: int
+    release_t: int
+    instrument: int
+    inst_seq: int
+    part: int
+    last_part: bool
+    orders: tuple[BookOrder, ...]
+
+
 type SbeMdMessage = (
     MdLogon
     | MdLogonAck
@@ -399,6 +425,7 @@ type SbeMdMessage = (
     | RunStatus
     | RunEnded
     | DefinitionsEnd
+    | BookOrders
 )
 
 
@@ -413,13 +440,24 @@ def _header(block_length: int, template_id: int) -> bytes:
     )
 
 
-def _encode_sub_unsub(template_id: int, request_id: int, scope: int, insts: Sequence[int]) -> bytes:
+def _encode_subscribe(msg: Subscribe) -> bytes:
     parts = [
-        _header(5, template_id),
-        struct.pack("<IB", request_id, scope),
-        encode_group_header(4, len(insts)),
+        _header(6, TEMPLATE_SUBSCRIBE),
+        struct.pack("<IBB", msg.request_id, msg.scope, 1 if msg.orders else 0),
+        encode_group_header(4, len(msg.instruments)),
     ]
-    for inst in insts:
+    for inst in msg.instruments:
+        parts.append(struct.pack("<I", inst))
+    return b"".join(parts)
+
+
+def _encode_unsubscribe(msg: Unsubscribe) -> bytes:
+    parts = [
+        _header(5, TEMPLATE_UNSUBSCRIBE),
+        struct.pack("<IB", msg.request_id, msg.scope),
+        encode_group_header(4, len(msg.instruments)),
+    ]
+    for inst in msg.instruments:
         parts.append(struct.pack("<I", inst))
     return b"".join(parts)
 
@@ -465,9 +503,9 @@ def encode_md(msg: SbeMdMessage) -> bytes:
     if isinstance(msg, MdLogonReject):
         return _header(2, TEMPLATE_MD_LOGON_REJECT) + struct.pack("<H", msg.reason)
     if isinstance(msg, Subscribe):
-        return _encode_sub_unsub(TEMPLATE_SUBSCRIBE, msg.request_id, msg.scope, msg.instruments)
+        return _encode_subscribe(msg)
     if isinstance(msg, Unsubscribe):
-        return _encode_sub_unsub(TEMPLATE_UNSUBSCRIBE, msg.request_id, msg.scope, msg.instruments)
+        return _encode_unsubscribe(msg)
     if isinstance(msg, SubscribeAck):
         return _header(4, TEMPLATE_SUBSCRIBE_ACK) + struct.pack("<I", msg.request_id)
     if isinstance(msg, SubscribeReject):
@@ -630,6 +668,31 @@ def encode_md(msg: SbeMdMessage) -> bytes:
         return _header(12, TEMPLATE_DEFINITIONS_END) + struct.pack(
             "<IQ", msg.request_id, msg.def_seq
         )
+    if isinstance(msg, BookOrders):
+        parts = [
+            _header(33, TEMPLATE_BOOK_ORDERS),
+            struct.pack(
+                "<QQIQIB",
+                msg.feed_seq,
+                msg.release_t,
+                msg.instrument,
+                msg.inst_seq,
+                msg.part,
+                1 if msg.last_part else 0,
+            ),
+            encode_group_header(33, len(msg.orders)),
+        ]
+        for entry in msg.orders:
+            parts.append(
+                struct.pack("<B", entry.side)
+                + encode_ticks128(entry.price)
+                + struct.pack(
+                    "<QQ",
+                    check_u64(entry.order_id, "order_id"),
+                    check_u64(entry.qty, "qty"),
+                )
+            )
+        return b"".join(parts)
     raise CodecError(f"unsupported sbe-md message type: {type(msg).__name__}")
 
 
@@ -661,8 +724,23 @@ def _decode_book_levels(buf: bytes, pos: int) -> tuple[tuple[BookLevel, ...], in
     return tuple(levels), pos
 
 
+def _decode_book_orders(buf: bytes, pos: int) -> tuple[tuple[BookOrder, ...], int]:
+    blk, count, pos = decode_group_header(buf, pos)
+    if blk < 33:
+        raise CodecError(f"book orders group block_length too small: {blk}")
+    orders: list[BookOrder] = []
+    for _ in range(count):
+        require_bytes(buf, pos, blk, "book order entry")
+        (side,) = struct.unpack_from("<B", buf, pos)
+        price = decode_ticks128(buf, pos + 1)
+        order_id, qty = struct.unpack_from("<QQ", buf, pos + 17)
+        orders.append(BookOrder(side=side, price=price, order_id=order_id, qty=qty))
+        pos += blk
+    return tuple(orders), pos
+
+
 def decode_md(buf: bytes) -> SbeMdMessage:
-    """Decode an SBE-MD message (schema 22617, templates 1..24)."""
+    """Decode an SBE-MD message (schema 22617, templates 1..25)."""
     hdr = decode_sbe_header(buf, 0)
     if hdr.schema_id != APP_SCHEMA_ID:
         raise CodecError(f"unexpected sbe-md schema id: {hdr.schema_id} (expected {APP_SCHEMA_ID})")
@@ -693,8 +771,13 @@ def decode_md(buf: bytes) -> SbeMdMessage:
     if tid == TEMPLATE_SUBSCRIBE:
         require_bytes(buf, body, 5, "Subscribe")
         req_id, scope = struct.unpack_from("<IB", buf, body)
+        if hdr.version >= 6 and hdr.block_length >= 6:
+            (orders_flag,) = struct.unpack_from("<B", buf, body + 5)
+            orders = bool(orders_flag)
+        else:
+            orders = False
         insts, _ = _decode_instruments_group(buf, after_root)
-        return Subscribe(request_id=req_id, scope=scope, instruments=insts)
+        return Subscribe(request_id=req_id, scope=scope, instruments=insts, orders=orders)
     if tid == TEMPLATE_UNSUBSCRIBE:
         require_bytes(buf, body, 5, "Unsubscribe")
         req_id, scope = struct.unpack_from("<IB", buf, body)
@@ -944,6 +1027,19 @@ def decode_md(buf: bytes) -> SbeMdMessage:
         require_bytes(buf, body, 12, "DefinitionsEnd")
         req_id, def_seq = struct.unpack_from("<IQ", buf, body)
         return DefinitionsEnd(request_id=req_id, def_seq=def_seq)
+    if tid == TEMPLATE_BOOK_ORDERS:
+        require_bytes(buf, body, 33, "BookOrders")
+        feed_seq, rel_t, inst, inst_seq, part, last_part = struct.unpack_from("<QQIQIB", buf, body)
+        book_orders, _ = _decode_book_orders(buf, after_root)
+        return BookOrders(
+            feed_seq=feed_seq,
+            release_t=rel_t,
+            instrument=inst,
+            inst_seq=inst_seq,
+            part=part,
+            last_part=bool(last_part),
+            orders=book_orders,
+        )
 
     raise CodecError(f"unknown sbe-md template id: {tid}")
 
@@ -1062,10 +1158,16 @@ class SbeMdClient:
         request_id: int,
         scope: MdScope | int,
         instruments: Sequence[int] = (),
+        orders: bool = False,
     ) -> None:
         """Send ``Subscribe (4)``."""
         await self.send_message(
-            Subscribe(request_id=request_id, scope=int(scope), instruments=tuple(instruments))
+            Subscribe(
+                request_id=request_id,
+                scope=int(scope),
+                instruments=tuple(instruments),
+                orders=orders,
+            )
         )
 
     async def unsubscribe(

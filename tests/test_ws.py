@@ -694,3 +694,148 @@ async def test_ws_client_subscribe_sends_greeks_only_when_true() -> None:
         {"type": "subscribe", "id": 1, "scope": "account"},
         {"type": "subscribe", "id": 2, "scope": "account", "greeks": True},
     ]
+
+
+def test_ws_v1283_iceberg_golden_vectors_and_subscribe_orders() -> None:
+    # Golden vector: new_order_iceberg from xynthex/frontend/test/vectors/ws-orders.json
+    iceberg_req = build_new_order(
+        req_id=13,
+        cl_ord_id=13,
+        instrument=42,
+        side="buy",
+        qty=10,
+        ord_type="limit",
+        price=3001,
+        tif="gtc",
+        display_qty=2,
+    )
+    assert iceberg_req == {
+        "type": "newOrder",
+        "reqId": "13",
+        "clOrdId": "13",
+        "instrument": 42,
+        "side": "buy",
+        "qty": "10",
+        "ordType": "limit",
+        "price": "3001",
+        "tif": "gtc",
+        "displayQty": "2",
+    }
+
+    # Accepts decimal digit string as well and omits displayQty when None.
+    iceberg_str = build_new_order(
+        req_id=14,
+        cl_ord_id=14,
+        instrument=42,
+        side="buy",
+        qty=10,
+        ord_type="limit",
+        price=3001,
+        tif="gtc",
+        display_qty="2",
+    )
+    assert iceberg_str["displayQty"] == "2"
+
+    plain = build_new_order(
+        req_id=15,
+        cl_ord_id=15,
+        instrument=42,
+        side="buy",
+        qty=10,
+        ord_type="limit",
+        price=3001,
+        tif="gtc",
+    )
+    assert "displayQty" not in plain
+
+    with pytest.raises(CodecError):
+        build_new_order(
+            req_id=16,
+            cl_ord_id=16,
+            instrument=42,
+            side="buy",
+            qty=10,
+            ord_type="limit",
+            price=3001,
+            tif="gtc",
+            display_qty=-1,
+        )
+    with pytest.raises(CodecError):
+        build_new_order(
+            req_id=17,
+            cl_ord_id=17,
+            instrument=42,
+            side="buy",
+            qty=10,
+            ord_type="limit",
+            price=3001,
+            tif="gtc",
+            display_qty="bad",
+        )
+
+    # Golden vector: open_order_iceberg from xynthex/frontend/test/vectors/ws-orders.json
+    open_order_raw = {
+        "type": "openOrder",
+        "seq": "121",
+        "t": "1806048000000000000",
+        "orderId": "5001",
+        "clOrdId": "12",
+        "session": 2,
+        "instrument": 42,
+        "side": "buy",
+        "displayQty": "2",
+        "price": "3001",
+        "leaves": "6",
+        "cumQty": "4",
+        "status": "partiallyFilled",
+    }
+    decoded_open = decode_ws_frame(json.dumps(open_order_raw))
+    assert decoded_open == open_order_raw
+
+    # Subscribe orders flag omitted unless True.
+    sub_plain = build_subscribe(req_id=1, scope="instruments", instruments=[42])
+    assert "orders" not in sub_plain
+    sub_false = build_subscribe(req_id=2, scope="instruments", instruments=[42], orders=False)
+    assert "orders" not in sub_false
+    sub_true = build_subscribe(req_id=3, scope="instruments", instruments=[42], orders=True)
+    assert sub_true == {
+        "type": "subscribe",
+        "id": 3,
+        "scope": "instruments",
+        "instruments": [42],
+        "orders": True,
+    }
+
+
+async def test_ws_client_subscribe_orders_and_new_order_iceberg() -> None:
+    received: list[dict[str, object]] = []
+
+    async def handle_client(websocket: websockets.ServerConnection) -> None:
+        hello = json.loads(await websocket.recv())
+        assert hello["type"] == "hello"
+        await websocket.send(json.dumps({"type": "welcome", "protocol": 1}))
+        for _ in range(3):
+            received.append(json.loads(await websocket.recv()))
+
+    async with websockets.serve(handle_client, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with WsClient(token="ws-tok", url=f"ws://127.0.0.1:{port}") as ws:
+            await ws.connect()
+            await ws.subscribe(req_id=1, scope="all")
+            await ws.subscribe(req_id=2, scope="all", orders=True)
+            await ws.new_order(
+                req_id=13,
+                cl_ord_id=13,
+                instrument=42,
+                side="buy",
+                qty=10,
+                ord_type="limit",
+                price=3001,
+                tif="gtc",
+                display_qty=2,
+            )
+            await asyncio.sleep(0.05)
+
+    assert received[0] == {"type": "subscribe", "id": 1, "scope": "all"}
+    assert received[1] == {"type": "subscribe", "id": 2, "scope": "all", "orders": True}
+    assert received[2]["displayQty"] == "2"

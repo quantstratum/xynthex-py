@@ -66,10 +66,10 @@ def test_dec128_rejects_non_finite_and_out_of_range() -> None:
         Dec128(lo=0, hi=0, scale=256)
 
 
-def test_reason_codes_cover_0_through_35() -> None:
+def test_reason_codes_cover_0_through_36() -> None:
     codes = list(ReasonCode)
-    assert len(codes) == 36
-    assert [int(c) for c in codes] == list(range(36))
+    assert len(codes) == 37
+    assert [int(c) for c in codes] == list(range(37))
     assert ReasonCode.UNKNOWN_INSTRUMENT.wire_name == "UnknownInstrument"
     assert ReasonCode.INSUFFICIENT_COLLATERAL.wire_name == "InsufficientCollateral"
     assert ReasonCode.REDUCE_ONLY.wire_name == "ReduceOnly"
@@ -81,7 +81,9 @@ def test_reason_codes_cover_0_through_35() -> None:
     assert ReasonCode.UNKNOWN_POSITION.wire_name == "UnknownPosition"
     assert int(ReasonCode.POSITION_SIDE) == 35
     assert ReasonCode.POSITION_SIDE.wire_name == "PositionSide"
-    assert XYNTHEX_SERVER_VERSION == "1.2.80"
+    assert int(ReasonCode.INVALID_DISPLAY_QTY) == 36
+    assert ReasonCode.INVALID_DISPLAY_QTY.wire_name == "InvalidDisplayQty"
+    assert XYNTHEX_SERVER_VERSION == "1.2.83"
     for code in codes:
         assert code.wire_name[0].isupper()
 

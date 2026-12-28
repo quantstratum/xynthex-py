@@ -13,7 +13,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from xynthex.errors import CodecError, ProtocolError, SessionError
-from xynthex.types import DEFAULT_WS_URL, PositionMode, PositionSide
+from xynthex.types import DEFAULT_WS_URL, U64_MAX, PositionMode, PositionSide
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -42,6 +42,21 @@ def _u64_str(value: int, field: str) -> str:
     if value < 0:
         raise CodecError(f"ws field {field} must be non-negative, got {value}")
     return str(value)
+
+
+def _u64_int_or_str(value: int | str, field: str) -> str:
+    if isinstance(value, bool):
+        raise CodecError(f"ws field {field} must be a non-negative u64, got bool")
+    if isinstance(value, int):
+        if not (0 <= value <= U64_MAX):
+            raise CodecError(f"ws field {field} out of u64 range: {value}")
+        return str(value)
+    if isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+        if not (0 <= parsed <= U64_MAX):
+            raise CodecError(f"ws field {field} out of u64 range: {value!r}")
+        return str(parsed)
+    raise CodecError(f"ws field {field} must be a non-negative u64 or digit string, got {value!r}")
 
 
 def _u128_str(value: int, field: str) -> str:
@@ -77,11 +92,12 @@ def build_subscribe(
     scope: WsSubscribeScope,
     instruments: Sequence[int] | None = None,
     greeks: bool = False,
+    orders: bool = False,
 ) -> WsFrame:
     """Build a ``subscribe`` client frame (omitting ``instruments`` for non-instrument scopes).
 
-    ``greeks`` is omitted from the wire frame unless ``True`` so pre-1.2.80 servers and callers
-    with Greeks disabled receive the exact legacy payload.
+    ``greeks`` and ``orders`` are omitted from the wire frame unless ``True`` so older servers
+    and callers with those options disabled receive the exact legacy payload.
     """
     frame: WsFrame = {"type": "subscribe", "id": req_id, "scope": scope}
     if scope == "instruments":
@@ -90,6 +106,8 @@ def build_subscribe(
         frame["instruments"] = list(instruments)
     if greeks:
         frame["greeks"] = True
+    if orders:
+        frame["orders"] = True
     return frame
 
 
@@ -152,6 +170,7 @@ def build_new_order(
     post_only: bool = False,
     reduce_only: bool = False,
     position_side: PositionSide | WsPositionSide | None = None,
+    display_qty: int | str | None = None,
 ) -> WsFrame:
     """Build a ``newOrder`` client frame."""
     frame: WsFrame = {
@@ -171,6 +190,8 @@ def build_new_order(
         frame["reduceOnly"] = True
     if position_side is not None:
         frame["positionSide"] = _position_side_str(position_side)
+    if display_qty is not None:
+        frame["displayQty"] = _u64_int_or_str(display_qty, "displayQty")
     return frame
 
 
@@ -390,10 +411,17 @@ class WsClient:
         scope: WsSubscribeScope,
         instruments: Sequence[int] | None = None,
         greeks: bool = False,
+        orders: bool = False,
     ) -> None:
         """Send a ``subscribe`` frame."""
         await self.send_frame(
-            build_subscribe(req_id=req_id, scope=scope, instruments=instruments, greeks=greeks)
+            build_subscribe(
+                req_id=req_id,
+                scope=scope,
+                instruments=instruments,
+                greeks=greeks,
+                orders=orders,
+            )
         )
 
     async def unsubscribe(
@@ -445,6 +473,7 @@ class WsClient:
         post_only: bool = False,
         reduce_only: bool = False,
         position_side: PositionSide | WsPositionSide | None = None,
+        display_qty: int | str | None = None,
     ) -> None:
         """Send a ``newOrder`` frame."""
         await self.send_frame(
@@ -460,6 +489,7 @@ class WsClient:
                 post_only=post_only,
                 reduce_only=reduce_only,
                 position_side=position_side,
+                display_qty=display_qty,
             )
         )
 

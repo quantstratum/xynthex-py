@@ -171,6 +171,7 @@ class FixExecutionReport:
     oco_group: int | None = None
     position_effect: str | None = None
     position_side: PositionSide | None = None
+    max_floor: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +389,7 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
             oco_group=msg.get_int(20021),
             position_effect=position_effect,
             position_side=position_side,
+            max_floor=msg.get_int(111),
         )
     if mt == "r":
         return FixMassCancelReport(
@@ -725,6 +727,7 @@ class FixClient:
         position_side: PositionSide | Literal["long", "short"] | None = None,
         trigger_source: str | None = None,
         oco_group: int | None = None,
+        max_floor: int | None = None,
         account: str | None = None,
         transact_time: str | None = None,
     ) -> int:
@@ -739,6 +742,10 @@ class FixClient:
             raise CodecError("new_order_single requires symbol (55) and/or security_id (48)")
         if oco_group is not None and not (0 <= oco_group <= U64_MAX):
             raise CodecError(f"fix OcoGroup (20021) must be in 0..={U64_MAX}, got {oco_group}")
+        if max_floor is not None and (
+            isinstance(max_floor, bool) or not (0 <= max_floor <= U64_MAX)
+        ):
+            raise CodecError(f"fix MaxFloor (111) must be in 0..={U64_MAX}, got {max_floor}")
         position_effect: str | None = None
         if position_side is not None:
             if isinstance(position_side, PositionSide):
@@ -774,6 +781,8 @@ class FixClient:
             fields.append((20019, trigger_source))
         if oco_group is not None:
             fields.append((20021, str(oco_group)))
+        if max_floor is not None:
+            fields.append((111, str(max_floor)))
         return await self.send_fields("D", fields)
 
     async def mass_cancel_request(
@@ -855,12 +864,17 @@ class FixClient:
         security_id: int | None = None,
         order_id: str | None = None,
         time_in_force: str | None = None,
+        max_floor: int | None = None,
         account: str | None = None,
         transact_time: str | None = None,
     ) -> int:
         """Send ``OrderCancelReplaceRequest (G)``."""
         if symbol is None and security_id is None:
             raise CodecError("replace_order requires symbol (55) and/or security_id (48)")
+        if max_floor is not None and (
+            isinstance(max_floor, bool) or not (0 <= max_floor <= U64_MAX)
+        ):
+            raise CodecError(f"fix MaxFloor (111) must be in 0..={U64_MAX}, got {max_floor}")
         fields: list[tuple[int, str]] = [
             (11, format_fix_cl_ord_id(cl_ord_id)),
             (41, format_fix_cl_ord_id(orig_cl_ord_id)),
@@ -881,6 +895,8 @@ class FixClient:
         fields.append((44, format_fix_decimal(price)))
         if time_in_force is not None:
             fields.append((59, time_in_force))
+        if max_floor is not None:
+            fields.append((111, str(max_floor)))
         return await self.send_fields("G", fields)
 
     async def security_list_request(
