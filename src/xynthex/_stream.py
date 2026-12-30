@@ -11,6 +11,28 @@ import time
 from xynthex.errors import SessionError
 
 
+async def open_stream_connection(
+    host: str,
+    port: int,
+    *,
+    ssl_context: ssl.SSLContext | bool,
+    timeout: float,
+    protocol: str,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open a TCP/TLS stream, wrapping transport and timeout errors in ``SessionError``."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_context),
+            timeout=timeout,
+        )
+    except TimeoutError as exc:
+        raise SessionError(f"{protocol} connect timed out after {timeout:.3g}s") from exc
+    except ssl.SSLError as exc:
+        raise SessionError(f"{protocol} tls handshake failed: {exc}") from exc
+    except OSError as exc:
+        raise SessionError(f"{protocol} connect failed: {exc}") from exc
+
+
 def write_frame(writer: asyncio.StreamWriter, data: bytes, *, protocol: str) -> None:
     """Write ``data`` to ``writer``, wrapping transport errors in ``SessionError``."""
     try:

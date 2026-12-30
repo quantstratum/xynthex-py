@@ -16,6 +16,7 @@ from xynthex._stream import (
     close_writer,
     compute_read_timeout,
     drain_writer,
+    open_stream_connection,
     write_frame,
 )
 from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
@@ -1293,29 +1294,47 @@ class SbeOeClient:
         """Open TLS connection and perform FIXP Negotiate + Establish handshake."""
         self._terminal_error = None
         self._rx_buf.clear()
-        self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
+        self._reader, self._writer = await open_stream_connection(
+            self._host,
+            self._port,
+            ssl_context=self._ssl_context,
             timeout=self._connect_timeout,
+            protocol="sbe-oe",
         )
         self._last_rx_monotonic = time.monotonic()
         creds_bytes = encode_oe(
             Credentials(account=self._account_id, cod=int(self._cod), secret=self._token)
         )
         now_ns = time.time_ns()
-        await self._send_raw(
-            encode_fixp(
-                Negotiate(
-                    session_id=self._session_id,
-                    timestamp=now_ns,
-                    client_flow=int(self._client_flow),
-                    credentials=creds_bytes,
+        try:
+            await self._send_raw(
+                encode_fixp(
+                    Negotiate(
+                        session_id=self._session_id,
+                        timestamp=now_ns,
+                        client_flow=int(self._client_flow),
+                        credentials=creds_bytes,
+                    )
                 )
             )
-        )
-        neg_reply = await asyncio.wait_for(
-            self._read_message(enforce_liveness=False),
-            timeout=self._connect_timeout,
-        )
+            neg_reply = await asyncio.wait_for(
+                self._read_message(enforce_liveness=False),
+                timeout=self._connect_timeout,
+            )
+        except asyncio.CancelledError:
+            self._abort_connection()
+            raise
+        except TimeoutError as exc:
+            self._abort_connection()
+            raise SessionError(
+                f"sbe-oe handshake timed out after {self._connect_timeout:.3g}s"
+            ) from exc
+        except OSError as exc:
+            self._abort_connection()
+            raise SessionError(f"sbe-oe handshake failed: {exc}") from exc
+        except Exception:
+            self._abort_connection()
+            raise
         if isinstance(neg_reply, NegotiationReject):
             await self.close()
             raise SessionError(
@@ -1332,21 +1351,36 @@ class SbeOeClient:
             await self.close()
             raise ProtocolError(f"unexpected fixp negotiation response: {type(neg_reply).__name__}")
 
-        await self._send_raw(
-            encode_fixp(
-                Establish(
-                    session_id=self._session_id,
-                    timestamp=time.time_ns(),
-                    keepalive_interval=self._keepalive_interval_ms,
-                    next_seq_no=self._next_seq_no,
-                    credentials=creds_bytes,
+        try:
+            await self._send_raw(
+                encode_fixp(
+                    Establish(
+                        session_id=self._session_id,
+                        timestamp=time.time_ns(),
+                        keepalive_interval=self._keepalive_interval_ms,
+                        next_seq_no=self._next_seq_no,
+                        credentials=creds_bytes,
+                    )
                 )
             )
-        )
-        est_reply = await asyncio.wait_for(
-            self._read_message(enforce_liveness=False),
-            timeout=self._connect_timeout,
-        )
+            est_reply = await asyncio.wait_for(
+                self._read_message(enforce_liveness=False),
+                timeout=self._connect_timeout,
+            )
+        except asyncio.CancelledError:
+            self._abort_connection()
+            raise
+        except TimeoutError as exc:
+            self._abort_connection()
+            raise SessionError(
+                f"sbe-oe handshake timed out after {self._connect_timeout:.3g}s"
+            ) from exc
+        except OSError as exc:
+            self._abort_connection()
+            raise SessionError(f"sbe-oe handshake failed: {exc}") from exc
+        except Exception:
+            self._abort_connection()
+            raise
         if isinstance(est_reply, EstablishmentReject):
             await self.close()
             raise SessionError(
@@ -1386,6 +1420,15 @@ class SbeOeClient:
                 encode_fixp(Terminate(session_id=self._session_id, code=code, reason=reason))
             )
         await self.close()
+
+    def _abort_connection(self) -> None:
+        self._terminal_error = None
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        self._rx_buf.clear()
+        if writer is not None:
+            abort_writer(writer)
 
     async def close(self) -> None:
         """Close the underlying TLS stream."""
