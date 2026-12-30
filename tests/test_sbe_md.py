@@ -692,3 +692,65 @@ async def test_sbe_md_client_subscribe_orders_and_book_orders_loopback() -> None
         assert ack == SubscribeAck(request_id=12)
         orders_msg = await md.read_message()
         assert orders_msg == expected_orders
+
+
+@pytest.mark.parametrize("close_mode", ["clean", "mid_message"])
+async def test_sbe_md_first_send_after_peer_close_raises_and_allows_reconnect(
+    close_mode: str,
+) -> None:
+    connection_count = 0
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connection_count
+        connection_count += 1
+        conn_num = connection_count
+        try:
+            prefix = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            logon = decode_md(await reader.readexactly(decode_md_length(prefix)))
+            assert isinstance(logon, MdLogon)
+            writer.write(
+                encode_md_frame(
+                    encode_md(MdLogonAck(1, 3, 5000, 64, 6, Dec128.from_decimal(Decimal("0.001"))))
+                )
+            )
+            await writer.drain()
+
+            if conn_num == 1:
+                if close_mode == "mid_message":
+                    partial = encode_md_frame(encode_md(Heartbeat(feed_seq=1, release_t=1)))
+                    writer.write(partial[: MD_LENGTH_PREFIX_LEN + 4])
+                    await writer.drain()
+                return
+
+            # Second connection: accept subscribe and reply with SubscribeAck.
+            prefix2 = await reader.readexactly(MD_LENGTH_PREFIX_LEN)
+            sub = decode_md(await reader.readexactly(decode_md_length(prefix2)))
+            assert isinstance(sub, Subscribe)
+            assert sub.request_id == 42
+            writer.write(encode_md_frame(encode_md(SubscribeAck(request_id=sub.request_id))))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeMdClient(token="md-token", host="127.0.0.1", port=port, ssl_context=False) as md,
+    ):
+        await md.connect()
+
+        with pytest.raises(SessionError):
+            await md.read_message()
+
+        # First send after peer close must fail immediately.
+        with pytest.raises(SessionError):
+            await md.subscribe(request_id=1, scope=MdScope.ALL)
+
+        # Reconnecting on the same client instance must succeed.
+        await md.connect()
+        await md.subscribe(request_id=42, scope=MdScope.ALL)
+        ack = await md.read_message()
+        assert ack == SubscribeAck(request_id=42)
+    assert connection_count == 2

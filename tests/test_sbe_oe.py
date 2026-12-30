@@ -1292,3 +1292,126 @@ async def test_sbe_oe_client_new_order_iceberg_display_qty_loopback() -> None:
     assert len(seen_orders) == 2
     assert seen_orders[0].display_qty == 2
     assert seen_orders[1].display_qty == 0
+
+
+@pytest.mark.parametrize("close_mode", ["clean", "mid_message", "terminate_then_close"])
+async def test_sbe_oe_first_send_after_peer_close_raises_and_preserves_seq_no(
+    close_mode: str,
+) -> None:
+    connection_count = 0
+
+    async def read_sofh_msg(reader: asyncio.StreamReader) -> object:
+        sofh_hdr = await reader.readexactly(SOFH_HEADER_LEN)
+        total_len, _ = decode_sofh_header(sofh_hdr)
+        payload = await reader.readexactly(total_len - SOFH_HEADER_LEN)
+        return decode_oe_wire(payload)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connection_count
+        connection_count += 1
+        conn_num = connection_count
+        try:
+            neg = await read_sofh_msg(reader)
+            assert isinstance(neg, Negotiate)
+            writer.write(
+                encode_sofh(encode_fixp(NegotiationResponse(neg.session_id, neg.timestamp, 1, b"")))
+            )
+            await writer.drain()
+
+            est = await read_sofh_msg(reader)
+            assert isinstance(est, Establish)
+            writer.write(
+                encode_sofh(
+                    encode_fixp(
+                        EstablishmentAck(
+                            est.session_id, est.timestamp, est.keepalive_interval, est.next_seq_no
+                        )
+                    )
+                )
+            )
+            await writer.drain()
+
+            if conn_num == 1:
+                if close_mode == "mid_message":
+                    partial = encode_sofh(encode_fixp(Sequence(next_seq_no=1)))
+                    writer.write(partial[: SOFH_HEADER_LEN + 2])
+                    await writer.drain()
+                elif close_mode == "terminate_then_close":
+                    writer.write(
+                        encode_sofh(
+                            encode_fixp(
+                                Terminate(
+                                    session_id=est.session_id,
+                                    code=0,
+                                    reason="server shutdown",
+                                )
+                            )
+                        )
+                    )
+                    await writer.drain()
+                return
+
+            # Second connection: accept an order and reply with a Sequence heartbeat.
+            order = await read_sofh_msg(reader)
+            assert isinstance(order, NewOrder)
+            assert order.cl_ord_id == 9002
+            writer.write(encode_sofh(encode_fixp(Sequence(next_seq_no=1))))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        SbeOeClient(
+            account_id=42,
+            token="oe-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as oe,
+    ):
+        await oe.connect()
+        seq_before_close = oe.next_seq_no
+        assert seq_before_close == 1
+
+        if close_mode == "terminate_then_close":
+            term_msg = await oe.read_message()
+            assert isinstance(term_msg, Terminate)
+            assert term_msg.reason == "server shutdown"
+
+        with pytest.raises(SessionError):
+            await oe.read_message()
+
+        # First send after peer close must fail and must not advance next_seq_no.
+        with pytest.raises(SessionError):
+            await oe.new_order(
+                cl_ord_id=9001,
+                instrument=1,
+                side=Side.BUY,
+                qty=1,
+                ord_type=OrdType.LIMIT,
+                price=10_000,
+                tif=Tif.GTC,
+            )
+        assert oe.next_seq_no == seq_before_close
+
+        # Reconnecting on the same client instance must succeed.
+        ack = await oe.connect()
+        assert isinstance(ack, EstablishmentAck)
+        sent_seq = await oe.new_order(
+            cl_ord_id=9002,
+            instrument=1,
+            side=Side.BUY,
+            qty=1,
+            ord_type=OrdType.LIMIT,
+            price=10_000,
+            tif=Tif.GTC,
+        )
+        assert sent_seq == seq_before_close
+        assert oe.next_seq_no == seq_before_close + 1
+        hb = await oe.read_message()
+        assert hb == Sequence(next_seq_no=1)
+    assert connection_count == 2
