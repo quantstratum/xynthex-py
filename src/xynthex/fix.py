@@ -11,7 +11,13 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Literal, NoReturn, Self
 
-from xynthex._stream import abort_writer, close_writer, compute_read_timeout, write_and_drain
+from xynthex._stream import (
+    abort_writer,
+    close_writer,
+    compute_read_timeout,
+    open_stream_connection,
+    write_and_drain,
+)
 from xynthex.errors import CodecError, HeartbeatTimeoutError, ProtocolError, SessionError
 from xynthex.types import DEFAULT_FIX_HOST, DEFAULT_FIX_PORT, U64_MAX, PositionSide
 
@@ -603,11 +609,22 @@ class FixClient:
     async def connect(self) -> None:
         """Open the underlying TLS TCP connection."""
         self._terminal_error = None
-        self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(self._host, self._port, ssl=self._ssl_context),
+        self._reader, self._writer = await open_stream_connection(
+            self._host,
+            self._port,
+            ssl_context=self._ssl_context,
             timeout=self._connect_timeout,
+            protocol="fix",
         )
         self._last_rx_monotonic = time.monotonic()
+
+    def _abort_connection(self) -> None:
+        self._terminal_error = None
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        if writer is not None:
+            abort_writer(writer)
 
     async def close(self) -> None:
         """Close the underlying TLS TCP connection."""
@@ -683,13 +700,26 @@ class FixClient:
         ]
         if cancel_on_disconnect is not None:
             fields.append((20001, "Y" if cancel_on_disconnect else "N"))
-        await self.send_fields("A", fields)
-        reply = parse_fix_message(
-            await asyncio.wait_for(
-                self._read_message(enforce_liveness=False),
-                timeout=self._connect_timeout,
+        try:
+            await self.send_fields("A", fields)
+            reply = parse_fix_message(
+                await asyncio.wait_for(
+                    self._read_message(enforce_liveness=False),
+                    timeout=self._connect_timeout,
+                )
             )
-        )
+        except asyncio.CancelledError:
+            self._abort_connection()
+            raise
+        except TimeoutError as exc:
+            self._abort_connection()
+            raise SessionError(f"fix logon timed out after {self._connect_timeout:.3g}s") from exc
+        except OSError as exc:
+            self._abort_connection()
+            raise SessionError(f"fix logon failed: {exc}") from exc
+        except Exception:
+            self._abort_connection()
+            raise
         if isinstance(reply, FixLogonAck):
             hb_s = float(
                 reply.heartbeat_int

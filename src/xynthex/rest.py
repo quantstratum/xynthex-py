@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 import httpx
 
-from xynthex.errors import ApiError, CodecError
+from xynthex.errors import ApiError, CodecError, SessionError
 from xynthex.types import DEFAULT_REST_BASE_URL, U64_MAX, AuthConfig, PositionMode, PositionSide
 
 if TYPE_CHECKING:
@@ -170,13 +170,16 @@ class RestClient:
         params: QueryParams | None = None,
         json_body: JsonDict | None = None,
     ) -> JsonDict:
-        response = await self._client.request(
-            method,
-            path,
-            params=params,
-            json=json_body,
-            headers=self._headers(authenticated=authenticated),
-        )
+        try:
+            response = await self._client.request(
+                method,
+                path,
+                params=params,
+                json=json_body,
+                headers=self._headers(authenticated=authenticated),
+            )
+        except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            raise SessionError(f"rest transport error on {method} {path}: {exc}") from exc
         if response.status_code >= 400:
             reason, param, detail, text, sub_code = _extract_error_info(response)
             raise ApiError(

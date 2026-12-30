@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import httpx
 
-from xynthex.errors import AuthError, CodecError
+from xynthex.errors import AuthError, CodecError, SessionError
 from xynthex.rest import RestClient
 from xynthex.types import DEFAULT_REST_BASE_URL, AuthConfig
 
@@ -366,13 +366,16 @@ class AuthClient:
         capture_cookie: bool = False,
         clear_cookie_on_success: bool = False,
     ) -> JsonDict:
-        response = await self._client.request(
-            method,
-            path,
-            params=params,
-            json=json_body,
-            headers=self._headers(auth_mode=auth_mode),
-        )
+        try:
+            response = await self._client.request(
+                method,
+                path,
+                params=params,
+                json=json_body,
+                headers=self._headers(auth_mode=auth_mode),
+            )
+        except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            raise SessionError(f"auth transport error on {method} {path}: {exc}") from exc
         if self._owns_client:
             self._client.cookies.clear()
         if response.status_code >= 400:

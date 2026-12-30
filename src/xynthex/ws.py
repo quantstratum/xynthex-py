@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import ssl
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import websockets
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import InvalidHandshake, InvalidStatus, WebSocketException
 
 from xynthex.errors import CodecError, ProtocolError, SessionError
 from xynthex.types import DEFAULT_WS_URL, U64_MAX, PositionMode, PositionSide
@@ -370,13 +371,50 @@ class WsClient:
             if self._ssl_context is not None
             else (ssl.create_default_context() if self._url.startswith("wss://") else None)
         )
-        self._conn = await websockets.connect(
-            self._url,
-            ssl=ssl_arg,
-            open_timeout=self._handshake_timeout,
-        )
-        await self.send_frame(build_hello(token=self._token))
-        reply = await asyncio.wait_for(self.recv(), timeout=self._handshake_timeout)
+        try:
+            self._conn = await websockets.connect(
+                self._url,
+                ssl=ssl_arg,
+                open_timeout=self._handshake_timeout,
+            )
+        except TimeoutError as exc:
+            raise SessionError(
+                f"ws connect timed out after {self._handshake_timeout:.3g}s"
+            ) from exc
+        except InvalidStatus as exc:
+            status = exc.response.status_code
+            raise SessionError(
+                f"ws upgrade rejected with http {status}: {exc}",
+                code=status,
+            ) from exc
+        except InvalidHandshake as exc:
+            raise SessionError(f"ws handshake failed: {exc}") from exc
+        except WebSocketException as exc:
+            raise SessionError(f"ws connect failed: {exc}") from exc
+        except ssl.SSLError as exc:
+            raise SessionError(f"ws tls handshake failed: {exc}") from exc
+        except OSError as exc:
+            raise SessionError(f"ws connect failed: {exc}") from exc
+
+        try:
+            await self.send_frame(build_hello(token=self._token))
+            reply = await asyncio.wait_for(self.recv(), timeout=self._handshake_timeout)
+        except asyncio.CancelledError:
+            await self._abort_connection()
+            raise
+        except TimeoutError as exc:
+            await self._abort_connection()
+            raise SessionError(f"ws hello timed out after {self._handshake_timeout:.3g}s") from exc
+        except WebSocketException as exc:
+            await self._abort_connection()
+            raise SessionError(f"ws hello failed: {exc}") from exc
+        except OSError as exc:
+            await self._abort_connection()
+            raise SessionError(f"ws hello failed: {exc}") from exc
+        except Exception:
+            await self._abort_connection()
+            raise
+
         msg_type = reply.get("type")
         if msg_type == "welcome":
             return reply
@@ -386,6 +424,19 @@ class WsClient:
             raise SessionError(f"ws hello rejected: {reason}", reason=reason)
         await self.close()
         raise ProtocolError(f"expected 'welcome' after hello, got '{msg_type}'")
+
+    async def _abort_connection(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is None:
+            return
+        transport = getattr(conn, "transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.abort()
+        else:
+            with contextlib.suppress(Exception):
+                await conn.close()
 
     async def close(self) -> None:
         """Close the WebSocket connection."""
@@ -401,7 +452,7 @@ class WsClient:
         encoded = encode_ws_frame(frame)
         try:
             await self._conn.send(encoded)
-        except (ConnectionClosed, OSError) as exc:
+        except (WebSocketException, OSError) as exc:
             raise SessionError(f"ws connection closed: {exc}") from exc
 
     async def subscribe(
@@ -605,7 +656,7 @@ class WsClient:
             raise SessionError("ws client is not connected")
         try:
             raw = await self._conn.recv()
-        except (ConnectionClosed, OSError) as exc:
+        except (WebSocketException, OSError) as exc:
             raise SessionError(f"ws connection closed: {exc}") from exc
         return decode_ws_frame(raw)
 
