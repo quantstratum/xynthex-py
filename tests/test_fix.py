@@ -952,3 +952,121 @@ async def test_fix_v1283_iceberg_max_floor_tag_111() -> None:
         ("G", "303", "2"),
         ("G", "304", None),
     ]
+
+
+@pytest.mark.parametrize("close_mode", ["clean", "mid_message", "logout_then_close"])
+async def test_fix_first_send_after_peer_close_raises_and_preserves_seq_num(
+    close_mode: str,
+) -> None:
+    connection_count = 0
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connection_count
+        connection_count += 1
+        conn_num = connection_count
+        try:
+            frame = await read_fix_frame(reader)
+            msg = decode_fix_message(frame)
+            assert msg.msg_type == "A"
+            ack = encode_fix_message(
+                msg_type="A",
+                seq_num=1,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+                body_fields=[(98, "0"), (108, "30"), (20017, "6"), (20018, "0.001")],
+            )
+            writer.write(ack)
+            await writer.drain()
+
+            if conn_num == 1:
+                if close_mode == "mid_message":
+                    hb = encode_fix_message(
+                        msg_type="0",
+                        seq_num=2,
+                        sender_comp_id="XYNTHEX",
+                        target_comp_id="ACC7",
+                    )
+                    writer.write(hb[: len(hb) // 2])
+                    await writer.drain()
+                elif close_mode == "logout_then_close":
+                    logout = encode_fix_message(
+                        msg_type="5",
+                        seq_num=2,
+                        sender_comp_id="XYNTHEX",
+                        target_comp_id="ACC7",
+                        body_fields=[(58, "server shutdown")],
+                    )
+                    writer.write(logout)
+                    await writer.drain()
+                return
+
+            # Second connection: accept an order and reply with a heartbeat.
+            order_frame = await read_fix_frame(reader)
+            order_msg = decode_fix_message(order_frame)
+            assert order_msg.msg_type == "D"
+            assert order_msg.get(11) == "9002"
+            hb = encode_fix_message(
+                msg_type="0",
+                seq_num=2,
+                sender_comp_id="XYNTHEX",
+                target_comp_id="ACC7",
+            )
+            writer.write(hb)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        FixClient(
+            account_id=7,
+            token="my-token",
+            host="127.0.0.1",
+            port=port,
+            ssl_context=False,
+        ) as client,
+    ):
+        await client.logon(heartbeat_int=30)
+        seq_before_close = client.next_seq_num
+        assert seq_before_close == 2
+
+        if close_mode == "logout_then_close":
+            logout_msg = await client.read_parsed_message()
+            assert isinstance(logout_msg, FixLogout)
+            assert logout_msg.text == "server shutdown"
+
+        with pytest.raises(SessionError):
+            await client.read_message()
+
+        # First send after peer close must fail and must not advance next_seq_num.
+        with pytest.raises(SessionError):
+            await client.new_order_single(
+                cl_ord_id=9001,
+                symbol="XYZ-USDC",
+                side="1",
+                order_qty=1,
+                ord_type="2",
+                price=Decimal("100.00"),
+                time_in_force="1",
+            )
+        assert client.next_seq_num == seq_before_close
+
+        # Reconnecting on the same client instance must succeed.
+        await client.connect()
+        await client.logon(heartbeat_int=30)
+        sent_seq = await client.new_order_single(
+            cl_ord_id=9002,
+            symbol="XYZ-USDC",
+            side="1",
+            order_qty=1,
+            ord_type="2",
+            price=Decimal("100.00"),
+            time_in_force="1",
+        )
+        assert sent_seq == 2
+        hb_reply = await client.read_parsed_message()
+        assert isinstance(hb_reply, FixHeartbeat)
+    assert connection_count == 2

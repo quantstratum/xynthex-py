@@ -1072,7 +1072,7 @@ class SbeMdClient:
             if liveness_timeout_s is None
             else liveness_timeout_s
         )
-        self._terminal_error: HeartbeatTimeoutError | None = None
+        self._terminal_error: SessionError | None = None
         self._last_rx_monotonic: float = time.monotonic()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -1131,10 +1131,12 @@ class SbeMdClient:
         if writer is not None:
             await close_writer(writer)
 
-    def _fail_heartbeat_timeout(self) -> NoReturn:
-        err = HeartbeatTimeoutError(
-            f"sbe-md liveness timeout: no data received for {self._liveness_timeout_s:.3g}s"
-        )
+    def _fail_terminal(
+        self,
+        err: SessionError,
+        *,
+        cause: BaseException | None = None,
+    ) -> NoReturn:
         self._terminal_error = err
         writer = self._writer
         self._reader = None
@@ -1142,7 +1144,16 @@ class SbeMdClient:
         self._rx_buf.clear()
         if writer is not None:
             abort_writer(writer)
+        if cause is not None:
+            raise err from cause
         raise err
+
+    def _fail_heartbeat_timeout(self) -> NoReturn:
+        self._fail_terminal(
+            HeartbeatTimeoutError(
+                f"sbe-md liveness timeout: no data received for {self._liveness_timeout_s:.3g}s"
+            )
+        )
 
     async def send_message(self, msg: SbeMdMessage) -> None:
         """Encode and transmit a length-prefixed SBE-MD message."""
@@ -1198,14 +1209,20 @@ class SbeMdClient:
                 except TimeoutError:
                     self._fail_heartbeat_timeout()
                 except OSError as exc:
-                    raise SessionError(f"sbe-md connection closed: {exc}") from exc
+                    self._fail_terminal(
+                        SessionError(f"sbe-md connection closed: {exc}"),
+                        cause=exc,
+                    )
             else:
                 try:
                     chunk = await self._reader.read(needed - len(self._rx_buf))
                 except OSError as exc:
-                    raise SessionError(f"sbe-md connection closed: {exc}") from exc
+                    self._fail_terminal(
+                        SessionError(f"sbe-md connection closed: {exc}"),
+                        cause=exc,
+                    )
             if not chunk:
-                raise SessionError("sbe-md connection closed by peer")
+                self._fail_terminal(SessionError("sbe-md connection closed by peer"))
             self._last_rx_monotonic = time.monotonic()
             self._rx_buf.extend(chunk)
 
