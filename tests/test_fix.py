@@ -1070,3 +1070,151 @@ async def test_fix_first_send_after_peer_close_raises_and_preserves_seq_num(
         hb_reply = await client.read_parsed_message()
         assert isinstance(hb_reply, FixHeartbeat)
     assert connection_count == 2
+
+
+def _parse_server_fix(msg_type: str, fields: list[tuple[int, str]]) -> object:
+    raw = encode_fix_message(
+        msg_type=msg_type,
+        seq_num=1,
+        sender_comp_id="XYNTHEX",
+        target_comp_id="ACC42",
+        sending_time="20270102-07:00:00.000",
+        body_fields=fields,
+    )
+    return parse_fix_message(decode_fix_message(raw))
+
+
+def test_fix_parse_liquidation_report_fields() -> None:
+    started = _parse_server_fix(
+        "U3",
+        [(1, "42"), (20002, "10"), (20008, "0"), (60, "20270102-07:00:00.000000000")],
+    )
+    assert isinstance(started, FixLiquidationReport)
+    assert started.account_seq == 10
+    assert started.status == 0
+    assert started.outcome is None
+    assert started.text is None
+    assert started.raw.msg_type == "U3"
+    assert started.raw.get(20008) == "0"
+
+    going_on = _parse_server_fix(
+        "U3",
+        [(1, "42"), (20002, "11"), (20008, "0"), (20009, "Open")],
+    )
+    assert isinstance(going_on, FixLiquidationReport)
+    assert going_on.account_seq == 11
+    assert going_on.status == 0
+    assert going_on.outcome == "Open"
+    assert going_on.raw.get(20009) == "Open"
+
+    ended = _parse_server_fix(
+        "U3",
+        [(1, "42"), (20002, "12"), (20008, "1"), (20009, "Uncovered"), (58, "done")],
+    )
+    assert isinstance(ended, FixLiquidationReport)
+    assert ended.account_seq == 12
+    assert ended.status == 1
+    assert ended.outcome == "Uncovered"
+    assert ended.text == "done"
+    assert ended.raw.get(20008) == "1"
+    assert ended.raw.get(20009) == "Uncovered"
+
+
+def test_fix_parse_account_report_status_fields() -> None:
+    gap = _parse_server_fix(
+        "U2",
+        [(20003, "req-1"), (20005, "0"), (20002, "5")],
+    )
+    assert isinstance(gap, FixAccountReportStatus)
+    assert gap.req_id == "req-1"
+    assert gap.status == 0
+    assert gap.account_seq == 5
+    assert gap.latest_account_seq is None
+    assert gap.text is None
+    assert gap.raw.msg_type == "U2"
+    assert gap.raw.get(20005) == "0"
+
+    end = _parse_server_fix(
+        "U2",
+        [(20003, "req-1"), (20005, "1"), (20002, "9"), (20007, "9")],
+    )
+    assert isinstance(end, FixAccountReportStatus)
+    assert end.req_id == "req-1"
+    assert end.status == 1
+    assert end.account_seq == 9
+    assert end.latest_account_seq == 9
+    assert end.raw.get(20002) == "9"
+    assert end.raw.get(20007) == "9"
+
+
+def test_fix_parse_execution_report_adl_fields() -> None:
+    ordinary = _parse_server_fix(
+        "8",
+        [
+            (37, "9001"),
+            (11, "1001"),
+            (17, "ex1"),
+            (150, "0"),
+            (39, "0"),
+            (55, "XYZ-PERP"),
+            (54, "1"),
+            (151, "10"),
+            (14, "0"),
+            (44, "100.50"),
+        ],
+    )
+    assert isinstance(ordinary, FixExecutionReport)
+    assert ordinary.adl_lots is None
+    assert ordinary.adl_position is None
+    assert ordinary.adl_cash is None
+    assert ordinary.adl_at_mark is None
+
+    adl_at_mark = _parse_server_fix(
+        "8",
+        [
+            (37, "NONE"),
+            (150, "F"),
+            (39, "2"),
+            (55, "XYZ-PERP"),
+            (54, "2"),
+            (32, "4"),
+            (151, "0"),
+            (14, "0"),
+            (20010, "4"),
+            (20011, "-6"),
+            (20012, "-1234567890123456789012"),
+            (20013, "Y"),
+            (58, "AutoDeleverage"),
+        ],
+    )
+    assert isinstance(adl_at_mark, FixExecutionReport)
+    assert adl_at_mark.adl_lots == 4
+    assert adl_at_mark.adl_position == -6
+    assert adl_at_mark.adl_cash == "-1234567890123456789012"
+    assert adl_at_mark.adl_at_mark is True
+    assert adl_at_mark.text == "AutoDeleverage"
+    assert adl_at_mark.raw.get(20010) == "4"
+
+    adl_not_at_mark = _parse_server_fix(
+        "8",
+        [
+            (37, "NONE"),
+            (150, "F"),
+            (39, "2"),
+            (55, "XYZ-PERP"),
+            (54, "1"),
+            (32, "2"),
+            (20010, "2"),
+            (20011, "3"),
+            (20012, "500000"),
+            (20013, "N"),
+        ],
+    )
+    assert isinstance(adl_not_at_mark, FixExecutionReport)
+    assert adl_not_at_mark.adl_lots == 2
+    assert adl_not_at_mark.adl_position == 3
+    assert adl_not_at_mark.adl_cash == "500000"
+    assert adl_not_at_mark.adl_at_mark is False
+
+    with pytest.raises(CodecError, match="20013"):
+        _parse_server_fix("8", [(37, "NONE"), (20013, "X")])
