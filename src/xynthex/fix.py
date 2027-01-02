@@ -112,6 +112,17 @@ class FixMessage:
         except InvalidOperation as exc:
             raise CodecError(f"fix tag {tag} is not a valid decimal: {val!r}") from exc
 
+    def get_bool(self, tag: int) -> bool | None:
+        """Return the first value for ``tag`` parsed as a FIX boolean (``Y``/``N``)."""
+        val = self.get(tag)
+        if val is None:
+            return None
+        if val == "Y":
+            return True
+        if val == "N":
+            return False
+        raise CodecError(f"fix tag {tag} is not a valid FIX boolean (Y/N): {val!r}")
+
 
 @dataclass(frozen=True, slots=True)
 class FixLogonAck:
@@ -178,6 +189,10 @@ class FixExecutionReport:
     position_effect: str | None = None
     position_side: PositionSide | None = None
     max_floor: int | None = None
+    adl_lots: int | None = None
+    adl_position: int | None = None
+    adl_cash: str | None = None
+    adl_at_mark: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,19 +260,34 @@ class FixSecurityStatus:
 
 @dataclass(frozen=True, slots=True)
 class FixAccountReportStatus:
-    """Parsed FIX ``AccountReportStatus (U2)``."""
+    """Parsed FIX ``AccountReportStatus (U2)``.
+
+    ``status`` (tag 20005) is ``0`` for a gap marker and ``1`` for the end marker.
+    ``account_seq`` (tag 20002) is the oldest kept report on a gap, or ``through`` at the end.
+    ``latest_account_seq`` (tag 20007) is the latest account sequence at the end.
+    """
 
     raw: FixMessage
     req_id: str | None
     text: str | None
+    status: int | None = None
+    account_seq: int | None = None
+    latest_account_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class FixLiquidationReport:
-    """Parsed FIX ``LiquidationReport (U3)``."""
+    """Parsed FIX ``LiquidationReport (U3)``.
+
+    ``account_seq`` is tag 20002, ``status`` (tag 20008) is ``0`` (started / going on)
+    or ``1`` (ended), and ``outcome`` (tag 20009) is the outcome name when present.
+    """
 
     raw: FixMessage
     text: str | None
+    account_seq: int | None = None
+    status: int | None = None
+    outcome: str | None = None
 
 
 type ParsedFixMessage = (
@@ -396,6 +426,10 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
             position_effect=position_effect,
             position_side=position_side,
             max_floor=msg.get_int(111),
+            adl_lots=msg.get_int(20010),
+            adl_position=msg.get_int(20011),
+            adl_cash=msg.get(20012),
+            adl_at_mark=msg.get_bool(20013),
         )
     if mt == "r":
         return FixMassCancelReport(
@@ -446,9 +480,22 @@ def parse_fix_message(msg: FixMessage) -> ParsedFixMessage:
             security_trading_status=msg.get_int(326),
         )
     if mt == "U2":
-        return FixAccountReportStatus(raw=msg, req_id=msg.get(20003), text=msg.get(58))
+        return FixAccountReportStatus(
+            raw=msg,
+            req_id=msg.get(20003),
+            text=msg.get(58),
+            status=msg.get_int(20005),
+            account_seq=msg.get_int(20002),
+            latest_account_seq=msg.get_int(20007),
+        )
     if mt == "U3":
-        return FixLiquidationReport(raw=msg, text=msg.get(58))
+        return FixLiquidationReport(
+            raw=msg,
+            text=msg.get(58),
+            account_seq=msg.get_int(20002),
+            status=msg.get_int(20008),
+            outcome=msg.get(20009),
+        )
     return msg
 
 
